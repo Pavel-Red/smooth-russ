@@ -64,6 +64,14 @@ function Wait-ForLaunchResult {
     throw "Policy did not reach blocked=$ShouldBlock for $Probe."
 }
 
+function Set-LabPolicy {
+    param([string] $Path)
+
+    Set-AppLockerPolicy -XmlPolicy $Path
+    & gpupdate.exe /target:computer /force /wait:30
+    if ($LASTEXITCODE -ne 0) { throw "Computer policy refresh failed: $LASTEXITCODE." }
+}
+
 $workspace = New-Item -ItemType Directory -Path (Join-Path $env:PUBLIC ('smooth-lab-' + [guid]::NewGuid()))
 $account = $null
 try {
@@ -103,18 +111,18 @@ try {
     Start-Service seclogon
     Start-Service AppIDSvc
     try {
-        Set-AppLockerPolicy -XmlPolicy (Join-Path $directory 'audit.xml')
+        Set-LabPolicy (Join-Path $directory 'audit.xml')
         Wait-ForLaunchResult $games[0] 1 $false
         Wait-ForLaunchResult $games[1] 2 $false
-        Set-AppLockerPolicy -XmlPolicy $blocked
+        Set-LabPolicy $blocked
         Wait-ForLaunchResult $games[0] 1 $true
         Wait-ForLaunchResult $games[1] 2 $true
-        Set-AppLockerPolicy -XmlPolicy $allowed
+        Set-LabPolicy $allowed
         Wait-ForLaunchResult $games[0] 1 $false
         Wait-ForLaunchResult $games[1] 2 $false
         Write-Host 'AppLocker enforcement passed with real process launches.'
     } finally {
-        Set-AppLockerPolicy -XmlPolicy (Join-Path $directory 'original-local.xml')
+        Set-LabPolicy (Join-Path $directory 'original-local.xml')
     }
 } finally {
     if ($account) { Remove-LocalUser -SID $account.SID }
