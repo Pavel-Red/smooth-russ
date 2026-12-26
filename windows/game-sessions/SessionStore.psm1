@@ -155,6 +155,7 @@ function Invoke-StoredSessionAction {
                     Outcome = $request.Outcome
                     Replay = $true
                     Status = Get-SessionStatus $record.Session $now
+                    Events = @(Get-FutureSessionEvents $record.Session $now)
                 }
             }
         }
@@ -175,6 +176,7 @@ function Invoke-StoredSessionAction {
             Outcome = $outcome
             Replay = $false
             Status = Get-SessionStatus $record.Session $now
+            Events = @(Get-FutureSessionEvents $record.Session $now)
         }
     } finally {
         $lock.Dispose()

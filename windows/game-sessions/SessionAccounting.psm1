@@ -93,8 +93,10 @@ function Get-SessionStatus {
 
     $remaining = 0L
     $reserved = 0L
+    $deadlineUtc = $null
     $mode = 'Normal'
     if ($State.Active) {
+        $deadlineUtc = $State.Active.EndUtc
         $elapsed = [Math]::Max(0L, [Math]::Min($Now, $State.Active.EndUtc) - $State.Active.StartUtc)
         if ($State.Active.Day -eq $time.Day) {
             $spent += $elapsed
@@ -121,6 +123,15 @@ function Get-SessionStatus {
         }
     }
 
+    $maxStart = 0L
+    $maxExtension = 0L
+    if (-not $startUnavailable) {
+        $maxStart = [Math]::Min($allocatable, $time.EndUtc - $Now)
+    }
+    if ($remaining -gt 0) {
+        $maxExtension = [Math]::Max(0L, [Math]::Min($allocatable, $time.EndUtc - $deadlineUtc))
+    }
+
     [pscustomobject] @{
         Mode = $mode
         Day = $time.Day
@@ -132,6 +143,9 @@ function Get-SessionStatus {
         AvailableSeconds = $available
         UnallocatedSeconds = $allocatable
         RemainingSeconds = $remaining
+        DeadlineUtc = $deadlineUtc
+        MaxStartSeconds = $maxStart
+        MaxExtensionSeconds = $maxExtension
         StartUnavailable = $startUnavailable
     }
 }
@@ -187,7 +201,7 @@ function Invoke-SessionTransition {
             if ($status.StartUnavailable) {
                 return $status.StartUnavailable
             }
-            $length = [Math]::Min($Seconds, [Math]::Min($status.UnallocatedSeconds, $status.DayEndsUtc - $Now))
+            $length = [Math]::Min($Seconds, $status.MaxStartSeconds)
             if ($length -le 0) { return 'NoTimeAvailable' }
 
             $State.Active = [pscustomobject] @{
@@ -201,7 +215,7 @@ function Invoke-SessionTransition {
         'Extend' {
             if (-not $State.Active) { return 'NoTimedSession' }
             $status = Get-SessionStatus $State $Now
-            $length = [Math]::Min($Seconds, [Math]::Min($status.UnallocatedSeconds, $status.DayEndsUtc - $State.Active.EndUtc))
+            $length = [Math]::Min($Seconds, $status.MaxExtensionSeconds)
             if ($length -le 0) { return 'NoTimeAvailable' }
             $State.Active.EndUtc += $length
             return 'Extended'
