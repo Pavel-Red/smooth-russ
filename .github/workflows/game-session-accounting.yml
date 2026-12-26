@@ -1,0 +1,24 @@
+name: Test Smooth game-session accounting
+
+on:
+  push:
+    branches: [game-session-accounting]
+    paths:
+      - 'windows/game-sessions/**'
+      - '.github/workflows/game-session-accounting.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  accounting:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test timing and transitions on Windows PowerShell
+        shell: powershell
+        run: windows/game-sessions/Test-SessionAccounting.ps1
