@@ -1,0 +1,288 @@
+diff --git a/crates/core/src/pl.txt b/crates/core/src/pl.txt
+index 1652b73..b2bc531 100644
+--- a/crates/core/src/pl.txt
++++ b/crates/core/src/pl.txt
+@@ -4,6 +4,10 @@ That did not work = Nie udało się
+ Connected. The limits appear after its next answer. = Połączono. Limity pojawią się po jego następnej odpowiedzi.
+ Focus is over = Koniec skupienia
+ Time is up = Czas minął
++Game session = Sesja gry
++Game session is over = Sesja gry zakończona
++Game session is running = Sesja gry już trwa
++End game session = Zakończ sesję gry
+ Copy = Kopiuj
+ Home = Panel główny
+ Weather = Pogoda
+diff --git a/crates/core/src/ru.txt b/crates/core/src/ru.txt
+index 637ad4e..31a6f65 100644
+--- a/crates/core/src/ru.txt
++++ b/crates/core/src/ru.txt
+@@ -4,6 +4,10 @@ That did not work = Не получилось
+ Connected. The limits appear after its next answer. = Подключено. Лимиты появятся после ответа Claude.
+ Focus is over = Фокус окончен
+ Time is up = Время вышло
++Game session = Игровая сессия
++Game session is over = Игровая сессия завершена
++Game session is running = Уже идёт игровая сессия
++End game session = Завершить игровую сессию
+ Copy = Копировать
+ Home = Главная
+ Weather = Погода
+diff --git a/crates/core/src/store.rs b/crates/core/src/store.rs
+index c3fb781..6f26f1b 100644
+--- a/crates/core/src/store.rs
++++ b/crates/core/src/store.rs
+@@ -68,6 +68,8 @@ pub struct KeptTimer {
+     pub at: i64,
+     pub paused: bool,
+     pub focus: bool,
++    #[serde(default)]
++    pub game: bool,
+ }
+ impl KeptTimer {
+     /// Milliseconds left now, if it still runs.
+@@ -118,7 +120,7 @@ mod tests {
+     use super::*;
+     #[test]
+     fn a_timer_goes_on() {
+-        let t = KeptTimer { total: 600, left: 90_000, at: 1000, paused: false, focus: true };
++        let t = KeptTimer { total: 600, left: 90_000, at: 1000, paused: false, focus: true, game: false };
+         assert_eq!((t.now(1002), t.now(990), t.now(1090)), (Some(88_000), Some(90_000), None));
+         assert_eq!(KeptTimer { paused: true, ..t }.now(5000), Some(90_000));
+         assert_eq!(KeptTimer::default().now(0), None);
+diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
+index cfe60ea..557b8ab 100644
+--- a/crates/shell/src/acts.rs
++++ b/crates/shell/src/acts.rs
+@@ -137,9 +137,19 @@ impl App {
+                 let _ = self.to.media.send(c);
+             }
+             Act::Timer(s) => self.timer(s, false),
++            Act::GameTimer(secs) => {
++                if self.st.timer.is_none() {
++                    self.start_timer(secs, false, true);
++                }
++            }
++            Act::GameTimerStop => {
++                if self.st.timer.as_ref().is_some_and(|t| t.game) {
++                    self.stop_timer();
++                }
++            }
+             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
+             Act::TimerPause => {
+-                if let Some(t) = &mut self.st.timer {
++                if let Some(t) = self.st.timer.as_mut().filter(|t| !t.game) {
+                     match t.paused.take() {
+                         Some(left) => t.ends = Instant::now() + left,
+                         None => t.paused = Some(t.left()),
+@@ -149,9 +159,9 @@ impl App {
+                 self.dirty |= topic::TIMER;
+             }
+             Act::TimerStop => {
+-                self.st.timer = None;
+-                self.cancel(Tick::Second);
+-                self.dirty |= topic::TIMER;
++                if self.st.timer.as_ref().is_some_and(|t| !t.game) {
++                    self.stop_timer();
++                }
+             }
+ 
+             Act::Tab(t) => {
+@@ -454,7 +464,19 @@ impl App {
+         });
+     }
+     fn timer(&mut self, secs: i64, focus: bool) {
+-        self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
++        if self.st.timer.as_ref().is_some_and(|t| t.game) {
++            self.say(tr("Game session is running"), "");
++            return;
++        }
++        self.start_timer(secs, focus, false);
++    }
++    fn stop_timer(&mut self) {
++        self.st.timer = None;
++        self.cancel(Tick::Second);
++        self.dirty |= topic::TIMER;
++    }
++    fn start_timer(&mut self, secs: i64, focus: bool, game: bool) {
++        self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus, game });
+         self.cancel(Tick::Second);
+         self.dirty |= topic::TIMER;
+         if self.panel() == Some(&What::Start) {
+diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
+index 7ddb0b3..63eed38 100644
+--- a/crates/shell/src/app.rs
++++ b/crates/shell/src/app.rs
+@@ -1834,7 +1834,7 @@ impl App {
+             let _ = std::fs::remove_file(kept);
+             if let Some(ms) = t.now(util::now()) {
+                 let left = Duration::from_millis(ms as u64);
+-                self.st.timer = Some(Timer { total: t.total, ends: Instant::now() + left, paused: t.paused.then_some(left), focus: t.focus });
++                self.st.timer = Some(Timer { total: t.total, ends: Instant::now() + left, paused: t.paused.then_some(left), focus: t.focus, game: t.game });
+             }
+         }
+         let was = self.memory.clone();
+@@ -1902,7 +1902,7 @@ impl App {
+     /// A timer goes on in the next copy.
+     fn keep_timer(&self) {
+         if let Some(t) = &self.st.timer {
+-            let t = KeptTimer { total: t.total, left: t.left().as_millis() as i64, at: util::now(), paused: t.paused.is_some(), focus: t.focus };
++            let t = KeptTimer { total: t.total, left: t.left().as_millis() as i64, at: util::now(), paused: t.paused.is_some(), focus: t.focus, game: t.game };
+             let _ = store::save(&file("timer.json"), &t);
+         }
+     }
+@@ -1913,7 +1913,14 @@ impl App {
+             let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
+         }
+         let len = smooth_core::date::exact(t.total);
+-        self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
++        let title = if t.game {
++            tr("Game session is over")
++        } else if t.focus {
++            tr("Focus is over")
++        } else {
++            tr("Time is up")
++        };
++        self.say(title, &len);
+         self.dirty |= topic::TIMER;
+     }
+ 
+diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
+index 223ee1c..b03e166 100644
+--- a/crates/shell/src/render.rs
++++ b/crates/shell/src/render.rs
+@@ -84,6 +84,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
+     Some(vec![match name {
+         "bar" => return Some(vec![]),
+         "home" => What::Home,
++        "home-game" => {
++            st.timer = Some(Timer { total: 1800, ends: Instant::now() + Duration::from_secs(1140), paused: None, focus: false, game: true });
++            What::Home
++        }
+         "month" => {
+             st.month = true;
+             st.tab = Tab::Todo;
+@@ -217,7 +221,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
+                     "agents" => st.agents = Some(vec![agent("Dark theme for the settings", Phase::Working), agent("Release notes", Phase::Working)]),
+                     "code" => {}
+                     "volume" => st.volume_until = Some(soon),
+-                    "timer" => st.timer = Some(Timer { total: 1500, ends: Instant::now() + Duration::from_secs(1112), paused: None, focus: true }),
++                    "timer" => st.timer = Some(Timer { total: 1500, ends: Instant::now() + Duration::from_secs(1112), paused: None, focus: true, game: false }),
+                     _ => {}
+                 }
+                 st.cfg.alerts.agents = Agents::All;
+@@ -292,7 +296,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
+         let number = value.parse::<f32>().ok();
+         match (name, number) {
+             ("pill-volume", Some(v)) => st.sound.volume = v,
+-            ("pill-timer", Some(v)) => st.timer = Some(Timer { total: 600, ends: Instant::now(), paused: None, focus: false }).map(|t| Timer { ends: t.ends + Duration::from_secs_f32(v), ..t }),
++            ("pill-timer", Some(v)) => st.timer = Some(Timer { total: 600, ends: Instant::now(), paused: None, focus: false, game: false }).map(|t| Timer { ends: t.ends + Duration::from_secs_f32(v), ..t }),
+             ("switcher", Some(v)) => {
+                 st.selected = v as usize;
+                 st.switch.truncate(6);
+diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
+index 0c600e0..d647507 100644
+--- a/crates/shell/src/state.rs
++++ b/crates/shell/src/state.rs
+@@ -164,6 +164,8 @@ pub enum Act {
+     CloseWindow(isize),
+     Media(os::media::Cmd),
+     Timer(i64),
++    GameTimer(i64),
++    GameTimerStop,
+     Focus,
+     TimerPause,
+     TimerStop,
+@@ -247,6 +249,7 @@ pub struct Timer {
+     pub ends: Instant,
+     pub paused: Option<Duration>,
+     pub focus: bool,
++    pub game: bool,
+ }
+ impl Timer {
+     pub fn left(&self) -> Duration {
+diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
+index 76f4d0b..5b302e3 100644
+--- a/crates/shell/src/views/bar.rs
++++ b/crates/shell/src/views/bar.rs
+@@ -638,6 +638,8 @@ fn pill(f: &mut Flow, st: &State) {
+                     tr("Paused")
+                 } else if t.focus {
+                     tr("Focus")
++                } else if t.game {
++                    tr("Game session")
+                 } else {
+                     tr("Timer")
+                 },
+@@ -649,7 +651,11 @@ fn pill(f: &mut Flow, st: &State) {
+             f.add(30.0, |ui, r| {
+                 let r = r.center(30.0, 30.0);
+                 let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
+-                ui.icon_button(r, gl, l, Act::TimerPause);
++                if t.game {
++                    ui.icon_button(r, g::CLOSE, tr("End game session"), Act::GameTimerStop);
++                } else {
++                    ui.icon_button(r, gl, l, Act::TimerPause);
++                }
+             });
+             f.gap(8.0);
+         }
+diff --git a/crates/shell/src/views/home.rs b/crates/shell/src/views/home.rs
+index c8b07ea..b84b1a1 100644
+--- a/crates/shell/src/views/home.rs
++++ b/crates/shell/src/views/home.rs
+@@ -46,6 +46,9 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
+     }
+     if h.timer {
+         y += 52.0 + 10.0;
++        if st.timer.is_none() {
++            y += 52.0 + 10.0;
++        }
+     }
+     if tab(st).is_some() {
+         y += 36.0 + 10.0 + LIST + 10.0;
+@@ -83,8 +86,14 @@ pub fn draw(ui: &mut Ui) {
+         a.cut_top(10.0);
+     }
+     if h.timer {
+-        timer(ui, a.cut_top(52.0));
+-        a.cut_top(10.0);
++        if st.timer.as_ref().is_none_or(|t| !t.game) {
++            timer(ui, a.cut_top(52.0));
++            a.cut_top(10.0);
++        }
++        if st.timer.as_ref().is_none_or(|t| t.game) {
++            game_timer(ui, a.cut_top(52.0));
++            a.cut_top(10.0);
++        }
+     }
+     if let Some(on) = tab(st) {
+         let items: Vec<_> = tabs(st)
+@@ -230,6 +239,27 @@ fn timer(ui: &mut Ui, r: Rect) {
+     ui.edit(a, Field::Timer, tr("Timer: 1h 30…"), 13.0);
+ }
+ 
++fn game_timer(ui: &mut Ui, r: Rect) {
++    let (st, c) = (ui.st, ui.c);
++    ui.card(r);
++    let mut a = r.inset(10.0, 9.0);
++    if let Some(t) = &st.timer {
++        let left = t.left().as_secs_f32();
++        let ring = a.cut_left(34.0);
++        ui.p.ring(ring.cx(), ring.cy(), 13.0, 3.2, left / t.total.max(1) as f32, c.accent, c.track);
++        a.cut_left(10.0);
++        ui.text(&countdown(left.ceil() as i64), a.cut_left(86.0), 20.0, 600, c.text);
++        ui.icon_button(a.cut_right(34.0), g::CLOSE, tr("End game session"), Act::GameTimerStop);
++    } else {
++        for n in [60, 30, 15] {
++            let length = tr("{} min").replace("{}", &n.to_string());
++            ui.button(a.cut_right(68.0), None, &length, Kind::Normal, Act::GameTimer(n * 60)).label = format!("{} · {length}", tr("Game session"));
++            a.cut_right(6.0);
++        }
++    }
++    ui.text(tr("Game session"), a, 13.0, 600, c.text);
++}
++
+ fn rows(st: &State, t: Tab) -> usize {
+     match t {
+         Tab::Stash => st.stash.items.len(),

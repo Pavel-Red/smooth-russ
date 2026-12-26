@@ -1,0 +1,62 @@
+name: Build Smooth with the game timer
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - name: Get the localization patch
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Get the official 0.5.0 source
+        uses: actions/checkout@v7
+        with:
+          repository: fursonek/smooth
+          ref: 42bcc18a8b64c7e0c5b82c5d0191aff53a04daea
+          path: upstream
+          persist-credentials: false
+
+      - name: Apply Russian localization
+        shell: bash
+        working-directory: upstream
+        run: |
+          sed 's/\r$//' ../smooth-v0.5.0-ru.patch | git apply -
+          sed 's/\r$//' ../smooth-game-timer.patch | git apply -
+
+      - name: Test and build Windows x64
+        working-directory: upstream
+        run: |
+          cargo test --workspace --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p smooth-shell
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the executable version
+        shell: bash
+        run: test "$(upstream/target/x86_64-pc-windows-msvc/release/smooth.exe --version | tr -d '\r')" = 'Smooth 0.5.0'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: smooth-0.5.0-ru-game-timer-windows-x64
+          path: upstream/target/x86_64-pc-windows-msvc/release/smooth.exe
+          if-no-files-found: error
+
+      - name: Render both game timer states
+        working-directory: upstream
+        run: |
+          target\x86_64-pc-windows-msvc\release\smooth.exe --render home game-timer-ready.png ru
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          target\x86_64-pc-windows-msvc\release\smooth.exe --render home-game game-timer-active.png ru
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: smooth-game-timer-previews
+          path: upstream/game-timer-*.png
+          if-no-files-found: error
