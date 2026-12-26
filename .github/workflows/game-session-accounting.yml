@@ -22,3 +22,6 @@ jobs:
       - name: Test timing and transitions on Windows PowerShell
         shell: powershell
         run: windows/game-sessions/Test-SessionAccounting.ps1
+      - name: Check protected state and repeated commands
+        shell: powershell
+        run: windows/game-sessions/Test-SessionStore.ps1

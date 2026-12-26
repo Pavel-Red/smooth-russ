@@ -229,4 +229,26 @@ function Invoke-SessionTransition {
     return 'Unchanged'
 }
 
-Export-ModuleMember -Function New-SessionState, Get-SessionStatus, Invoke-SessionTransition
+function Get-FutureSessionEvents {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [object] $State,
+        [Parameter(Mandatory)] [long] $Now
+    )
+
+    if (-not $State.Active) { return }
+    foreach ($seconds in @(600, 300, 60, 0)) {
+        $eventUtc = $State.Active.EndUtc - $seconds
+        if ($eventUtc -gt $Now) {
+            [pscustomobject] @{
+                Type = if ($seconds) { 'Warning' } else { 'Expire' }
+                AtUtc = $eventUtc
+                SecondsRemaining = $seconds
+                ExpectedId = $State.Active.Id
+                ExpectedEndUtc = $State.Active.EndUtc
+            }
+        }
+    }
+}
+
+Export-ModuleMember -Function New-SessionState, Get-SessionStatus, Get-FutureSessionEvents, Invoke-SessionTransition
