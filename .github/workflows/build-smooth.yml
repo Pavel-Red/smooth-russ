@@ -1,4 +1,4 @@
-name: Build Smooth in Russian
+name: Build Smooth 0.5.0 in Russian
 
 on: workflow_dispatch
 
@@ -9,17 +9,37 @@ jobs:
   build:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v7
+      - name: Get the localization patch
+        uses: actions/checkout@v7
         with:
-          repository: 1xteam/smooth
-          ref: cf894c361bea86c82acac60a6725640fa860496c
           persist-credentials: false
 
-      - name: Build Windows x64 executable
-        run: cargo build --release --locked -p smooth-shell
+      - name: Get the official 0.5.0 source
+        uses: actions/checkout@v7
+        with:
+          repository: fursonek/smooth
+          ref: 42bcc18a8b64c7e0c5b82c5d0191aff53a04daea
+          path: upstream
+          persist-credentials: false
+
+      - name: Apply Russian localization
+        working-directory: upstream
+        run: git apply ../smooth-v0.5.0-ru.patch
+
+      - name: Test and build Windows x64
+        working-directory: upstream
+        run: |
+          cargo test --workspace --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p smooth-shell
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the executable version
+        shell: bash
+        run: test "$(upstream/target/x86_64-pc-windows-msvc/release/smooth.exe --version | tr -d '\r')" = 'Smooth 0.5.0'
 
       - uses: actions/upload-artifact@v7
         with:
-          name: smooth-ru-windows-x64
-          path: target/release/smooth.exe
+          name: smooth-0.5.0-ru-windows-x64
+          path: upstream/target/x86_64-pc-windows-msvc/release/smooth.exe
           if-no-files-found: error
