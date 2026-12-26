@@ -1,0 +1,25 @@
+name: Build Smooth in Russian
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: 1xteam/smooth
+          ref: cf894c361bea86c82acac60a6725640fa860496c
+          persist-credentials: false
+
+      - name: Build Windows x64 executable
+        run: cargo build --release --locked -p smooth-shell
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: smooth-ru-windows-x64
+          path: target/release/smooth.exe
+          if-no-files-found: error
