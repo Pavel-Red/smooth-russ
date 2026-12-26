@@ -66,7 +66,7 @@ function Add-AllowRule {
     $policy = $Collection.OwnerDocument
     $fragment = $policy.CreateDocumentFragment()
     $fragment.InnerXml = $ConditionXml
-    $rule = $policy.CreateElement($fragment.FirstChild.Name.Replace('Condition', 'Rule'))
+    $rule = $policy.CreateElement($fragment.FirstChild.LocalName.Replace('Condition', 'Rule'))
     $rule.SetAttribute('Id', [guid]::NewGuid().ToString())
     $rule.SetAttribute('Name', "Smooth Lab allow baseline ($($Collection.GetAttribute('Type')))")
     $rule.SetAttribute('Description', '')
@@ -87,7 +87,7 @@ function Add-DenyRule {
     $type = $Collection.GetAttribute('Type')
     [xml] $generated = $FileInformation | New-AppLockerPolicy -RuleType $RuleType -User $accountName -Xml
     $rules = $generated.SelectNodes("/AppLockerPolicy/RuleCollection[@Type='$type']/*")
-    if ($rules.Count -ne 1 -or $rules[0].Name -notin @('FilePublisherRule', 'FileHashRule')) {
+    if ($rules.Count -ne 1 -or $rules[0].LocalName -notin @('FilePublisherRule', 'FileHashRule')) {
         throw "Expected one publisher or hash rule for $type."
     }
     $rule = $Collection.OwnerDocument.ImportNode($rules[0], $true)
