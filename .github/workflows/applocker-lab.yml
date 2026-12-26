@@ -1,0 +1,27 @@
+name: Check Smooth AppLocker lab
+
+on:
+  push:
+    branches: [game-sessions-applocker-lab]
+    paths:
+      - 'experiments/game-sessions-applocker/**'
+      - '.github/workflows/applocker-lab.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Evaluate lab policies for a standard local account
+        run: experiments/game-sessions-applocker/Test-LabPolicies.ps1
