@@ -20,15 +20,26 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 function Wait-ForLaunchResult {
     param([string] $Probe, [int] $ExpectedExitCode, [bool] $ShouldBlock)
 
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($Probe)
+    $startInfo.WorkingDirectory = $workspace.FullName
+    $startInfo.UserName = $account.Name
+    $startInfo.Domain = $env:COMPUTERNAME
+    $startInfo.Password = $password
+    $startInfo.LoadUserProfile = $true
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     do {
         $blockedByPolicy = $false
         try {
-            $process = Start-Process -FilePath $Probe -WorkingDirectory $workspace.FullName `
-                -Credential $credential -PassThru
+            $process = [System.Diagnostics.Process]::Start($startInfo)
             try {
-                if (-not $process.WaitForExit(3000) -or $process.ExitCode -ne $ExpectedExitCode) {
-                    throw "Unexpected result from $Probe."
+                if (-not $process.WaitForExit(10000)) {
+                    throw "Probe $Probe did not exit within 10 seconds."
+                }
+                if ($process.ExitCode -ne $ExpectedExitCode) {
+                    throw "Probe $Probe exited with $($process.ExitCode), expected $ExpectedExitCode."
                 }
             } finally {
                 $process.Dispose()
@@ -89,7 +100,6 @@ try {
     }
     Write-Host 'AppLocker policy evaluation passed.'
 
-    $credential = [System.Management.Automation.PSCredential]::new($accountName, $password)
     Start-Service seclogon
     Start-Service AppIDSvc
     try {
