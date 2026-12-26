@@ -13,7 +13,47 @@ foreach ($script in Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1') {
     }
 }
 
-$workspace = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('smooth-lab-' + [guid]::NewGuid()))
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'Run this enforcement test only on an ephemeral GitHub-hosted Windows runner.'
+}
+
+function Wait-ForLaunchResult {
+    param([string] $Probe, [int] $ExpectedExitCode, [bool] $ShouldBlock)
+
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    do {
+        $blockedByPolicy = $false
+        try {
+            $process = Start-Process -FilePath $Probe -WorkingDirectory $workspace.FullName `
+                -Credential $credential -PassThru
+            try {
+                if (-not $process.WaitForExit(3000) -or $process.ExitCode -ne $ExpectedExitCode) {
+                    throw "Unexpected result from $Probe."
+                }
+            } finally {
+                $process.Dispose()
+            }
+        } catch {
+            $failure = $_.Exception
+            while ($failure.InnerException) {
+                $failure = $failure.InnerException
+            }
+            if ($failure -isnot [System.ComponentModel.Win32Exception] -or $failure.NativeErrorCode -ne 1260) {
+                throw
+            }
+            $blockedByPolicy = $true
+        }
+
+        if ($blockedByPolicy -eq $ShouldBlock) {
+            Write-Host "Probe result: blocked=$blockedByPolicy after $($timer.ElapsedMilliseconds) ms."
+            return
+        }
+        Start-Sleep -Milliseconds 250
+    } while ($timer.Elapsed.TotalSeconds -lt 20)
+    throw "Policy did not reach blocked=$ShouldBlock for $Probe."
+}
+
+$workspace = New-Item -ItemType Directory -Path (Join-Path $env:PUBLIC ('smooth-lab-' + [guid]::NewGuid()))
 $account = $null
 try {
     $password = ConvertTo-SecureString ("aA1!" + [guid]::NewGuid().ToString()) -AsPlainText -Force
@@ -48,6 +88,24 @@ try {
         throw 'Expected audit mode for both rule collections.'
     }
     Write-Host 'AppLocker policy evaluation passed.'
+
+    $credential = [System.Management.Automation.PSCredential]::new($accountName, $password)
+    Start-Service seclogon
+    Start-Service AppIDSvc
+    try {
+        Set-AppLockerPolicy -XmlPolicy (Join-Path $directory 'audit.xml')
+        Wait-ForLaunchResult $games[0] 1 $false
+        Wait-ForLaunchResult $games[1] 2 $false
+        Set-AppLockerPolicy -XmlPolicy $blocked
+        Wait-ForLaunchResult $games[0] 1 $true
+        Wait-ForLaunchResult $games[1] 2 $true
+        Set-AppLockerPolicy -XmlPolicy $allowed
+        Wait-ForLaunchResult $games[0] 1 $false
+        Wait-ForLaunchResult $games[1] 2 $false
+        Write-Host 'AppLocker enforcement passed with real process launches.'
+    } finally {
+        Set-AppLockerPolicy -XmlPolicy (Join-Path $directory 'original-local.xml')
+    }
 } finally {
     if ($account) { Remove-LocalUser -SID $account.SID }
     Remove-Item -LiteralPath $workspace.FullName -Recurse -Force
