@@ -38,9 +38,10 @@ try {
     exit 123
 }
 "@
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probeCommand))
+    $probeScript = Join-Path $workspace.FullName 'Invoke-Probe.ps1'
+    Set-Content -LiteralPath $probeScript -Value $probeCommand -Encoding UTF8
     $shell = Join-Path $PSHOME 'powershell.exe'
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($shell, "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded")
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($shell, "-NoLogo -NoProfile -NonInteractive -File `"$probeScript`"")
     $startInfo.WorkingDirectory = $workspace.FullName
     $startInfo.UserName = $account.Name
     $startInfo.Domain = $env:COMPUTERNAME
