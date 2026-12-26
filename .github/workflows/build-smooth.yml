@@ -23,8 +23,9 @@ jobs:
           persist-credentials: false
 
       - name: Apply Russian localization
+        shell: bash
         working-directory: upstream
-        run: git apply ../smooth-v0.5.0-ru.patch
+        run: sed 's/\r$//' ../smooth-v0.5.0-ru.patch | git apply -
 
       - name: Test and build Windows x64
         working-directory: upstream
