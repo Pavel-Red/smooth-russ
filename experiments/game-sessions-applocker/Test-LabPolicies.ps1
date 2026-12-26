@@ -20,7 +20,27 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 function Wait-ForLaunchResult {
     param([string] $Probe, [int] $ExpectedExitCode, [bool] $ShouldBlock)
 
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($Probe)
+    # Start the probe from a shell already running as the standard account.
+    $probePath = $Probe.Replace("'", "''")
+    $probeCommand = @"
+if ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne '$($account.SID.Value)') { exit 125 }
+try {
+    `$probeInfo = [System.Diagnostics.ProcessStartInfo]::new('$probePath')
+    `$probeInfo.UseShellExecute = `$false
+    `$probeInfo.CreateNoWindow = `$true
+    `$child = [System.Diagnostics.Process]::Start(`$probeInfo)
+    if (-not `$child.WaitForExit(3000)) { exit 124 }
+    exit `$child.ExitCode
+} catch {
+    `$failure = `$_.Exception
+    while (`$failure.InnerException) { `$failure = `$failure.InnerException }
+    if (`$failure -is [System.ComponentModel.Win32Exception]) { exit `$failure.NativeErrorCode }
+    exit 123
+}
+"@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probeCommand))
+    $shell = Join-Path $PSHOME 'powershell.exe'
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($shell, "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded")
     $startInfo.WorkingDirectory = $workspace.FullName
     $startInfo.UserName = $account.Name
     $startInfo.Domain = $env:COMPUTERNAME
@@ -38,7 +58,9 @@ function Wait-ForLaunchResult {
                 if (-not $process.WaitForExit(10000)) {
                     throw "Probe $Probe did not exit within 10 seconds."
                 }
-                if ($process.ExitCode -ne $ExpectedExitCode) {
+                if ($process.ExitCode -eq 1260) {
+                    $blockedByPolicy = $true
+                } elseif ($process.ExitCode -ne $ExpectedExitCode) {
                     throw "Probe $Probe exited with $($process.ExitCode), expected $ExpectedExitCode."
                 }
             } finally {
@@ -61,6 +83,12 @@ function Wait-ForLaunchResult {
         }
         Start-Sleep -Milliseconds 250
     } while ($timer.Elapsed.TotalSeconds -lt 20)
+    $events = Get-WinEvent -FilterHashtable @{
+        LogName = 'Microsoft-Windows-AppLocker/EXE and DLL'
+        StartTime = $started
+        Id = 8000, 8001, 8003, 8004, 8008, 8027
+    } -ErrorAction SilentlyContinue
+    $events | Select-Object -First 12 TimeCreated, Id, Message | Format-List | Out-Host
     throw "Policy did not reach blocked=$ShouldBlock for $Probe."
 }
 
@@ -110,6 +138,7 @@ try {
 
     Start-Service seclogon
     Start-Service AppIDSvc
+    $started = Get-Date
     try {
         Set-LabPolicy (Join-Path $directory 'audit.xml')
         Wait-ForLaunchResult $games[0] 1 $false
