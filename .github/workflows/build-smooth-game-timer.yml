@@ -1,6 +1,12 @@
 name: Build Smooth with the game timer
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    branches: [smooth-game-timer]
+    paths:
+      - 'smooth-game-timer.patch'
+      - '.github/workflows/build-smooth-game-timer.yml'
 
 permissions:
   contents: read
