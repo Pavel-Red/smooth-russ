@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/pl.txt b/crates/core/src/pl.txt
-index 1652b73..d53aa5a 100644
+index 1652b73..327dc8e 100644
 --- a/crates/core/src/pl.txt
 +++ b/crates/core/src/pl.txt
 @@ -4,6 +4,7 @@ That did not work = Nie udało się
@@ -10,17 +10,16 @@ index 1652b73..d53aa5a 100644
  Copy = Kopiuj
  Home = Panel główny
  Weather = Pogoda
-@@ -516,3 +517,8 @@ MB = MB
+@@ -516,3 +517,7 @@ MB = MB
  KB = KB
  {}/s = {}/s
  {} km/h = {} km/h
-+
 +Windows sign-out = Wylogowanie z Windows
 +Save your work. Windows will sign out in {}. = Zapisz pracę. Wylogowanie za {}.
 +Windows could not sign out = Nie udało się wylogować z Windows
 +Cancel sign-out timer = Anuluj minutnik wylogowania
 diff --git a/crates/core/src/ru.txt b/crates/core/src/ru.txt
-index 637ad4e..6ba778c 100644
+index 637ad4e..68ab6a7 100644
 --- a/crates/core/src/ru.txt
 +++ b/crates/core/src/ru.txt
 @@ -4,6 +4,7 @@ That did not work = Не получилось
@@ -31,11 +30,10 @@ index 637ad4e..6ba778c 100644
  Copy = Копировать
  Home = Главная
  Weather = Погода
-@@ -516,3 +517,8 @@ Show on the bar = Показывать на панели
+@@ -516,3 +517,7 @@ Show on the bar = Показывать на панели
  Tray icons = Значки области уведомлений
  Volume mixer = Микшер громкости
  active = загрузки
-+
 +Windows sign-out = Выход из Windows
 +Save your work. Windows will sign out in {}. = Сохраните работу. Выход через {}.
 +Windows could not sign out = Не удалось выйти из Windows
