@@ -1,33 +1,45 @@
 diff --git a/crates/core/src/pl.txt b/crates/core/src/pl.txt
-index 1652b73..b2bc531 100644
+index 1652b73..d53aa5a 100644
 --- a/crates/core/src/pl.txt
 +++ b/crates/core/src/pl.txt
-@@ -4,6 +4,10 @@ That did not work = Nie udało się
+@@ -4,6 +4,7 @@ That did not work = Nie udało się
  Connected. The limits appear after its next answer. = Połączono. Limity pojawią się po jego następnej odpowiedzi.
  Focus is over = Koniec skupienia
  Time is up = Czas minął
-+Game session = Sesja gry
-+Game session is over = Sesja gry zakończona
 +Game session is running = Sesja gry już trwa
-+End game session = Zakończ sesję gry
  Copy = Kopiuj
  Home = Panel główny
  Weather = Pogoda
+@@ -516,3 +517,8 @@ MB = MB
+ KB = KB
+ {}/s = {}/s
+ {} km/h = {} km/h
++
++Windows sign-out = Wylogowanie z Windows
++Save your work. Windows will sign out in {}. = Zapisz pracę. Wylogowanie za {}.
++Windows could not sign out = Nie udało się wylogować z Windows
++Cancel sign-out timer = Anuluj minutnik wylogowania
 diff --git a/crates/core/src/ru.txt b/crates/core/src/ru.txt
-index 637ad4e..31a6f65 100644
+index 637ad4e..6ba778c 100644
 --- a/crates/core/src/ru.txt
 +++ b/crates/core/src/ru.txt
-@@ -4,6 +4,10 @@ That did not work = Не получилось
+@@ -4,6 +4,7 @@ That did not work = Не получилось
  Connected. The limits appear after its next answer. = Подключено. Лимиты появятся после ответа Claude.
  Focus is over = Фокус окончен
  Time is up = Время вышло
-+Game session = Игровая сессия
-+Game session is over = Игровая сессия завершена
 +Game session is running = Уже идёт игровая сессия
-+End game session = Завершить игровую сессию
  Copy = Копировать
  Home = Главная
  Weather = Погода
+@@ -516,3 +517,8 @@ Show on the bar = Показывать на панели
+ Tray icons = Значки области уведомлений
+ Volume mixer = Микшер громкости
+ active = загрузки
++
++Windows sign-out = Выход из Windows
++Save your work. Windows will sign out in {}. = Сохраните работу. Выход через {}.
++Windows could not sign out = Не удалось выйти из Windows
++Cancel sign-out timer = Отменить выход по таймеру
 diff --git a/crates/core/src/store.rs b/crates/core/src/store.rs
 index c3fb781..6f26f1b 100644
 --- a/crates/core/src/store.rs
@@ -50,8 +62,25 @@ index c3fb781..6f26f1b 100644
          assert_eq!((t.now(1002), t.now(990), t.now(1090)), (Some(88_000), Some(90_000), None));
          assert_eq!(KeptTimer { paused: true, ..t }.now(5000), Some(90_000));
          assert_eq!(KeptTimer::default().now(0), None);
+diff --git a/crates/platform/src/util.rs b/crates/platform/src/util.rs
+index b0c5dd7..6ffc12a 100644
+--- a/crates/platform/src/util.rs
++++ b/crates/platform/src/util.rs
+@@ -316,10 +316,8 @@ pub mod session {
+             let _ = LockWorkStation();
+         }
+     }
+-    pub fn sign_out() {
+-        unsafe {
+-            let _ = ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED);
+-        }
++    pub fn sign_out() -> Result<()> {
++        unsafe { ExitWindowsEx(EWX_LOGOFF, SHTDN_REASON_FLAG_PLANNED) }
+     }
+     fn allow() -> Result<()> {
+         unsafe {
 diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
-index cfe60ea..557b8ab 100644
+index cfe60ea..8f2d3fc 100644
 --- a/crates/shell/src/acts.rs
 +++ b/crates/shell/src/acts.rs
 @@ -137,9 +137,19 @@ impl App {
@@ -88,7 +117,18 @@ index cfe60ea..557b8ab 100644
              }
  
              Act::Tab(t) => {
-@@ -454,7 +464,19 @@ impl App {
+@@ -251,7 +261,9 @@ impl App {
+                 match s {
+                     Session::Lock => util::session::lock(),
+                     Session::Sleep => util::session::sleep(),
+-                    Session::SignOut => util::session::sign_out(),
++                    Session::SignOut => {
++                        let _ = util::session::sign_out();
++                    }
+                     Session::Restart => util::session::restart(),
+                     Session::ShutDown => util::session::shut_down(),
+                 }
+@@ -454,7 +466,19 @@ impl App {
          });
      }
      fn timer(&mut self, secs: i64, focus: bool) {
@@ -105,40 +145,87 @@ index cfe60ea..557b8ab 100644
 +        self.dirty |= topic::TIMER;
 +    }
 +    fn start_timer(&mut self, secs: i64, focus: bool, game: bool) {
-+        self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus, game });
++        self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus, game, game_warning: 0 });
          self.cancel(Tick::Second);
          self.dirty |= topic::TIMER;
          if self.panel() == Some(&What::Start) {
 diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
-index 7ddb0b3..63eed38 100644
+index 7ddb0b3..38c2133 100644
 --- a/crates/shell/src/app.rs
 +++ b/crates/shell/src/app.rs
-@@ -1834,7 +1834,7 @@ impl App {
+@@ -521,6 +521,8 @@ impl App {
+             Tick::Second => {
+                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
+                     self.timer_done();
++                } else {
++                    self.warn_before_sign_out();
+                 }
+                 self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
+             }
+@@ -1832,9 +1834,9 @@ impl App {
+         if kept.exists() {
+             let t: KeptTimer = store::load(&kept);
              let _ = std::fs::remove_file(kept);
-             if let Some(ms) = t.now(util::now()) {
+-            if let Some(ms) = t.now(util::now()) {
++            if let Some(ms) = t.now(util::now()).filter(|_| !t.game) {
                  let left = Duration::from_millis(ms as u64);
 -                self.st.timer = Some(Timer { total: t.total, ends: Instant::now() + left, paused: t.paused.then_some(left), focus: t.focus });
-+                self.st.timer = Some(Timer { total: t.total, ends: Instant::now() + left, paused: t.paused.then_some(left), focus: t.focus, game: t.game });
++                self.st.timer = Some(Timer { total: t.total, ends: Instant::now() + left, paused: t.paused.then_some(left), focus: t.focus, game: false, game_warning: 0 });
              }
          }
          let was = self.memory.clone();
-@@ -1902,7 +1902,7 @@ impl App {
+@@ -1901,19 +1903,56 @@ impl App {
+     }
      /// A timer goes on in the next copy.
      fn keep_timer(&self) {
-         if let Some(t) = &self.st.timer {
+-        if let Some(t) = &self.st.timer {
 -            let t = KeptTimer { total: t.total, left: t.left().as_millis() as i64, at: util::now(), paused: t.paused.is_some(), focus: t.focus };
++        if let Some(t) = self.st.timer.as_ref().filter(|t| !t.game) {
 +            let t = KeptTimer { total: t.total, left: t.left().as_millis() as i64, at: util::now(), paused: t.paused.is_some(), focus: t.focus, game: t.game };
              let _ = store::save(&file("timer.json"), &t);
          }
      }
-@@ -1913,7 +1913,14 @@ impl App {
+ 
++    fn warn_before_sign_out(&mut self) {
++        let Some(timer) = self.st.timer.as_mut().filter(|timer| timer.game) else { return };
++        let left = timer.left();
++        let stage = if left <= Duration::from_secs(60) {
++            2
++        } else if left <= Duration::from_secs(300) {
++            1
++        } else {
++            0
++        };
++        if stage <= timer.game_warning {
++            return;
++        }
++        timer.game_warning = stage;
++        let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
++        let body = tr("Save your work. Windows will sign out in {}.").replace("{}", &smooth_core::date::countdown(seconds as i64));
++        unsafe {
++            let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
++        }
++        self.say(tr("Windows sign-out"), &body);
++    }
++
+     fn timer_done(&mut self) {
+         let Some(t) = self.st.timer.take() else { return };
+         unsafe {
              let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
          }
          let len = smooth_core::date::exact(t.total);
 -        self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
-+        let title = if t.game {
-+            tr("Game session is over")
-+        } else if t.focus {
++        if t.game {
++            self.dirty |= topic::TIMER;
++            if !self.run.hands_off {
++                self.save();
++                if let Err(error) = util::session::sign_out() {
++                    self.say(tr("Windows could not sign out"), &error.to_string());
++                }
++            }
++            return;
++        }
++        let title = if t.focus {
 +            tr("Focus is over")
 +        } else {
 +            tr("Time is up")
@@ -148,7 +235,7 @@ index 7ddb0b3..63eed38 100644
      }
  
 diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
-index 223ee1c..b03e166 100644
+index 223ee1c..9029a4b 100644
 --- a/crates/shell/src/render.rs
 +++ b/crates/shell/src/render.rs
 @@ -84,6 +84,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
@@ -156,7 +243,7 @@ index 223ee1c..b03e166 100644
          "bar" => return Some(vec![]),
          "home" => What::Home,
 +        "home-game" => {
-+            st.timer = Some(Timer { total: 1800, ends: Instant::now() + Duration::from_secs(1140), paused: None, focus: false, game: true });
++            st.timer = Some(Timer { total: 1800, ends: Instant::now() + Duration::from_secs(1140), paused: None, focus: false, game: true, game_warning: 0 });
 +            What::Home
 +        }
          "month" => {
@@ -167,7 +254,7 @@ index 223ee1c..b03e166 100644
                      "code" => {}
                      "volume" => st.volume_until = Some(soon),
 -                    "timer" => st.timer = Some(Timer { total: 1500, ends: Instant::now() + Duration::from_secs(1112), paused: None, focus: true }),
-+                    "timer" => st.timer = Some(Timer { total: 1500, ends: Instant::now() + Duration::from_secs(1112), paused: None, focus: true, game: false }),
++                    "timer" => st.timer = Some(Timer { total: 1500, ends: Instant::now() + Duration::from_secs(1112), paused: None, focus: true, game: false, game_warning: 0 }),
                      _ => {}
                  }
                  st.cfg.alerts.agents = Agents::All;
@@ -176,12 +263,12 @@ index 223ee1c..b03e166 100644
          match (name, number) {
              ("pill-volume", Some(v)) => st.sound.volume = v,
 -            ("pill-timer", Some(v)) => st.timer = Some(Timer { total: 600, ends: Instant::now(), paused: None, focus: false }).map(|t| Timer { ends: t.ends + Duration::from_secs_f32(v), ..t }),
-+            ("pill-timer", Some(v)) => st.timer = Some(Timer { total: 600, ends: Instant::now(), paused: None, focus: false, game: false }).map(|t| Timer { ends: t.ends + Duration::from_secs_f32(v), ..t }),
++            ("pill-timer", Some(v)) => st.timer = Some(Timer { total: 600, ends: Instant::now(), paused: None, focus: false, game: false, game_warning: 0 }).map(|t| Timer { ends: t.ends + Duration::from_secs_f32(v), ..t }),
              ("switcher", Some(v)) => {
                  st.selected = v as usize;
                  st.switch.truncate(6);
 diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
-index 0c600e0..d647507 100644
+index 0c600e0..884b385 100644
 --- a/crates/shell/src/state.rs
 +++ b/crates/shell/src/state.rs
 @@ -164,6 +164,8 @@ pub enum Act {
@@ -193,16 +280,17 @@ index 0c600e0..d647507 100644
      Focus,
      TimerPause,
      TimerStop,
-@@ -247,6 +249,7 @@ pub struct Timer {
+@@ -247,6 +249,8 @@ pub struct Timer {
      pub ends: Instant,
      pub paused: Option<Duration>,
      pub focus: bool,
 +    pub game: bool,
++    pub game_warning: u8,
  }
  impl Timer {
      pub fn left(&self) -> Duration {
 diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
-index 76f4d0b..5b302e3 100644
+index 76f4d0b..1a861a2 100644
 --- a/crates/shell/src/views/bar.rs
 +++ b/crates/shell/src/views/bar.rs
 @@ -638,6 +638,8 @@ fn pill(f: &mut Flow, st: &State) {
@@ -210,7 +298,7 @@ index 76f4d0b..5b302e3 100644
                  } else if t.focus {
                      tr("Focus")
 +                } else if t.game {
-+                    tr("Game session")
++                    tr("Windows sign-out")
                  } else {
                      tr("Timer")
                  },
@@ -220,7 +308,7 @@ index 76f4d0b..5b302e3 100644
                  let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
 -                ui.icon_button(r, gl, l, Act::TimerPause);
 +                if t.game {
-+                    ui.icon_button(r, g::CLOSE, tr("End game session"), Act::GameTimerStop);
++                    ui.icon_button(r, g::CLOSE, tr("Cancel sign-out timer"), Act::GameTimerStop);
 +                } else {
 +                    ui.icon_button(r, gl, l, Act::TimerPause);
 +                }
@@ -228,7 +316,7 @@ index 76f4d0b..5b302e3 100644
              f.gap(8.0);
          }
 diff --git a/crates/shell/src/views/home.rs b/crates/shell/src/views/home.rs
-index c8b07ea..b84b1a1 100644
+index c8b07ea..f871bcb 100644
 --- a/crates/shell/src/views/home.rs
 +++ b/crates/shell/src/views/home.rs
 @@ -46,6 +46,9 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
@@ -272,15 +360,15 @@ index c8b07ea..b84b1a1 100644
 +        ui.p.ring(ring.cx(), ring.cy(), 13.0, 3.2, left / t.total.max(1) as f32, c.accent, c.track);
 +        a.cut_left(10.0);
 +        ui.text(&countdown(left.ceil() as i64), a.cut_left(86.0), 20.0, 600, c.text);
-+        ui.icon_button(a.cut_right(34.0), g::CLOSE, tr("End game session"), Act::GameTimerStop);
++        ui.icon_button(a.cut_right(34.0), g::CLOSE, tr("Cancel sign-out timer"), Act::GameTimerStop);
 +    } else {
 +        for n in [60, 30, 15] {
 +            let length = tr("{} min").replace("{}", &n.to_string());
-+            ui.button(a.cut_right(68.0), None, &length, Kind::Normal, Act::GameTimer(n * 60)).label = format!("{} · {length}", tr("Game session"));
++            ui.button(a.cut_right(68.0), None, &length, Kind::Normal, Act::GameTimer(n * 60)).label = format!("{} · {length}", tr("Windows sign-out"));
 +            a.cut_right(6.0);
 +        }
 +    }
-+    ui.text(tr("Game session"), a, 13.0, 600, c.text);
++    ui.text(tr("Windows sign-out"), a, 13.0, 600, c.text);
 +}
 +
  fn rows(st: &State, t: Tab) -> usize {
