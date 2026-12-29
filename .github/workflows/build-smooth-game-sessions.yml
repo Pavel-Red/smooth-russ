@@ -59,9 +59,13 @@ jobs:
       - name: Render the Russian game session panel
         working-directory: upstream
         run: |
+          $exe = 'target\x86_64-pc-windows-msvc\release\smooth.exe'
           foreach ($view in 'game-sessions', 'game-sessions-active', 'game-sessions-parent') {
-            target\x86_64-pc-windows-msvc\release\smooth.exe --render $view "$view.png" ru
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $png = "$view.png"
+            $process = Start-Process $exe -ArgumentList '--render', $view, $png, 'ru' -PassThru -Wait
+            if ($process.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $png)) {
+              throw "Rendering $view failed with exit code $($process.ExitCode)"
+            }
           }
 
       - uses: actions/upload-artifact@v7
