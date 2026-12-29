@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/pl.txt b/crates/core/src/pl.txt
-index 1652b73..327dc8e 100644
+index 1652b73..b46b463 100644
 --- a/crates/core/src/pl.txt
 +++ b/crates/core/src/pl.txt
 @@ -4,6 +4,7 @@ That did not work = Nie udało się
@@ -10,7 +10,7 @@ index 1652b73..327dc8e 100644
  Copy = Kopiuj
  Home = Panel główny
  Weather = Pogoda
-@@ -516,3 +517,7 @@ MB = MB
+@@ -516,3 +517,9 @@ MB = MB
  KB = KB
  {}/s = {}/s
  {} km/h = {} km/h
@@ -18,8 +18,10 @@ index 1652b73..327dc8e 100644
 +Save your work. Windows will sign out in {}. = Zapisz pracę. Wylogowanie za {}.
 +Windows could not sign out = Nie udało się wylogować z Windows
 +Cancel sign-out timer = Anuluj minutnik wylogowania
++Study = Nauka
++Holidays = Wakacje
 diff --git a/crates/core/src/ru.txt b/crates/core/src/ru.txt
-index 637ad4e..68ab6a7 100644
+index 637ad4e..c0adfc5 100644
 --- a/crates/core/src/ru.txt
 +++ b/crates/core/src/ru.txt
 @@ -4,6 +4,7 @@ That did not work = Не получилось
@@ -30,7 +32,7 @@ index 637ad4e..68ab6a7 100644
  Copy = Копировать
  Home = Главная
  Weather = Погода
-@@ -516,3 +517,7 @@ Show on the bar = Показывать на панели
+@@ -516,3 +517,9 @@ Show on the bar = Показывать на панели
  Tray icons = Значки области уведомлений
  Volume mixer = Микшер громкости
  active = загрузки
@@ -38,6 +40,8 @@ index 637ad4e..68ab6a7 100644
 +Save your work. Windows will sign out in {}. = Сохраните работу. Выход через {}.
 +Windows could not sign out = Не удалось выйти из Windows
 +Cancel sign-out timer = Отменить выход по таймеру
++Study = Учёба
++Holidays = Каникулы
 diff --git a/crates/core/src/store.rs b/crates/core/src/store.rs
 index c3fb781..6f26f1b 100644
 --- a/crates/core/src/store.rs
@@ -314,20 +318,37 @@ index 76f4d0b..1a861a2 100644
              f.gap(8.0);
          }
 diff --git a/crates/shell/src/views/home.rs b/crates/shell/src/views/home.rs
-index c8b07ea..f871bcb 100644
+index c8b07ea..47aed32 100644
 --- a/crates/shell/src/views/home.rs
 +++ b/crates/shell/src/views/home.rs
-@@ -46,6 +46,9 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
+@@ -3,7 +3,7 @@ use super::bar::{greeting, music_color};
+ use crate::state::*;
+ use crate::ui::*;
+ use smooth_compose::Align;
+-use smooth_core::date::{clock, countdown, minutes};
++use smooth_core::date::{clock, countdown, exact, minutes};
+ use smooth_core::i18n::{capital, long_date, month, tr, weekday_short};
+ use smooth_core::stash::StashKind;
+ use smooth_core::{rect, Rect};
+@@ -11,6 +11,7 @@ use smooth_core::{rect, Rect};
+ const W: f32 = 456.0;
+ const PAD: f32 = 18.0;
+ const LIST: f32 = 186.0;
++const SIGN_OUT_PRESETS_HEIGHT: f32 = 78.0;
+ 
+ fn tabs(st: &State) -> Vec<Tab> {
+     let h = &st.cfg.home;
+@@ -46,6 +47,9 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
      }
      if h.timer {
          y += 52.0 + 10.0;
 +        if st.timer.is_none() {
-+            y += 52.0 + 10.0;
++            y += SIGN_OUT_PRESETS_HEIGHT + 10.0;
 +        }
      }
      if tab(st).is_some() {
          y += 36.0 + 10.0 + LIST + 10.0;
-@@ -83,8 +86,14 @@ pub fn draw(ui: &mut Ui) {
+@@ -83,8 +87,15 @@ pub fn draw(ui: &mut Ui) {
          a.cut_top(10.0);
      }
      if h.timer {
@@ -338,13 +359,14 @@ index c8b07ea..f871bcb 100644
 +            a.cut_top(10.0);
 +        }
 +        if st.timer.as_ref().is_none_or(|t| t.game) {
-+            game_timer(ui, a.cut_top(52.0));
++            let height = if st.timer.is_none() { SIGN_OUT_PRESETS_HEIGHT } else { 52.0 };
++            game_timer(ui, a.cut_top(height));
 +            a.cut_top(10.0);
 +        }
      }
      if let Some(on) = tab(st) {
          let items: Vec<_> = tabs(st)
-@@ -230,6 +239,27 @@ fn timer(ui: &mut Ui, r: Rect) {
+@@ -230,6 +241,31 @@ fn timer(ui: &mut Ui, r: Rect) {
      ui.edit(a, Field::Timer, tr("Timer: 1h 30…"), 13.0);
  }
  
@@ -359,14 +381,18 @@ index c8b07ea..f871bcb 100644
 +        a.cut_left(10.0);
 +        ui.text(&countdown(left.ceil() as i64), a.cut_left(86.0), 20.0, 600, c.text);
 +        ui.icon_button(a.cut_right(34.0), g::CLOSE, tr("Cancel sign-out timer"), Act::GameTimerStop);
++        ui.text(tr("Windows sign-out"), a, 13.0, 600, c.text);
 +    } else {
-+        for n in [60, 30, 15] {
-+            let length = tr("{} min").replace("{}", &n.to_string());
-+            ui.button(a.cut_right(68.0), None, &length, Kind::Normal, Act::GameTimer(n * 60)).label = format!("{} · {length}", tr("Windows sign-out"));
-+            a.cut_right(6.0);
++        ui.text(tr("Windows sign-out"), a.cut_top(21.0), 13.0, 600, c.text);
++        a.cut_top(6.0);
++        let width = (a.w - 8.0) / 2.0;
++        for (name, minutes) in [(tr("Study"), 70), (tr("Holidays"), 100)] {
++            let seconds = minutes * 60;
++            let label = format!("{name} · {}", exact(seconds));
++            ui.button(a.cut_left(width), None, &label, Kind::Normal, Act::GameTimer(seconds)).label = format!("{} · {label}", tr("Windows sign-out"));
++            a.cut_left(8.0);
 +        }
 +    }
-+    ui.text(tr("Windows sign-out"), a, 13.0, 600, c.text);
 +}
 +
  fn rows(st: &State, t: Tab) -> usize {
