@@ -1,0 +1,1940 @@
+diff --git a/crates/core/src/game_sessions.rs b/crates/core/src/game_sessions.rs
+new file mode 100644
+index 0000000..8be7405
+--- /dev/null
++++ b/crates/core/src/game_sessions.rs
+@@ -0,0 +1,196 @@
++//! Daily game-session accounting. The caller supplies UTC seconds and the local calendar boundary.
++use serde::{Deserialize, Serialize};
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
++pub enum Mode {
++    #[default]
++    Study,
++    Holidays,
++}
++
++impl Mode {
++    pub fn index(self) -> usize {
++        match self {
++            Self::Study => 0,
++            Self::Holidays => 1,
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Rule {
++    pub path: String,
++    pub folder: bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Active {
++    pub started_utc: i64,
++    pub accounted_utc: i64,
++    pub end_utc: i64,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(default)]
++pub struct Sessions {
++    pub mode: Mode,
++    pub minutes: [u16; 2],
++    pub rules: Vec<Rule>,
++    pub pin: Vec<u8>,
++    pub day: i64,
++    pub spent: i64,
++    pub bonus: i64,
++    pub active: Option<Active>,
++}
++
++#[derive(Clone, Copy)]
++pub struct Clock {
++    pub utc: i64,
++    pub day: i64,
++    pub midnight_utc: i64,
++}
++
++impl Default for Sessions {
++    fn default() -> Self {
++        Self { mode: Mode::Study, minutes: [70, 100], rules: vec![], pin: vec![], day: 0, spent: 0, bonus: 0, active: None }
++    }
++}
++
++impl Sessions {
++    fn charge(&mut self, utc: i64) {
++        if let Some(active) = &mut self.active {
++            let until = utc.min(active.end_utc).max(active.accounted_utc);
++            self.spent = self.spent.saturating_add(until.saturating_sub(active.accounted_utc));
++            active.accounted_utc = until;
++        }
++    }
++
++    pub fn reconcile(&mut self, clock: Clock) {
++        if self.day != clock.day {
++            self.day = clock.day;
++            self.spent = 0;
++            self.bonus = 0;
++            self.active = None;
++        } else if self.active.as_ref().is_some_and(|a| clock.utc >= a.end_utc) {
++            self.finish(clock.utc);
++        }
++    }
++
++    pub fn remaining(&self, utc: i64) -> i64 {
++        let running = self.active.as_ref().map_or(0, |a| utc.min(a.end_utc).saturating_sub(a.accounted_utc).max(0));
++        (i64::from(self.minutes[self.mode.index()]) * 60)
++            .saturating_add(self.bonus)
++            .saturating_sub(self.spent)
++            .saturating_sub(running)
++            .max(0)
++    }
++
++    pub fn left(&self, utc: i64) -> Option<i64> {
++        self.active.as_ref().map(|a| a.end_utc.saturating_sub(utc).max(0))
++    }
++
++    pub fn start(&mut self, clock: Clock) {
++        self.reconcile(clock);
++        if self.active.is_none() {
++            let end_utc = clock.utc.saturating_add(self.remaining(clock.utc)).min(clock.midnight_utc);
++            if end_utc > clock.utc {
++                self.active = Some(Active { started_utc: clock.utc, accounted_utc: clock.utc, end_utc });
++            }
++        }
++    }
++
++    pub fn finish(&mut self, utc: i64) {
++        self.charge(utc);
++        self.active = None;
++    }
++
++    /// Checkpoint elapsed time under the old budget before applying a change.
++    pub fn change_budget(&mut self, clock: Clock, change: impl FnOnce(&mut Self)) {
++        self.reconcile(clock);
++        self.charge(clock.utc);
++        change(self);
++        let remaining = self.remaining(clock.utc);
++        if let Some(active) = &mut self.active {
++            let end = active.accounted_utc.saturating_add(remaining).min(clock.midnight_utc);
++            if remaining == 0 || end <= clock.utc {
++                self.active = None;
++            } else {
++                active.end_utc = end;
++            }
++        }
++    }
++}
++
++/// Show only a freshly crossed threshold. A timer restored between thresholds stays quiet.
++pub fn warning(previous: i64, left: i64) -> Option<i64> {
++    [60, 300, 600].into_iter().find(|&at| previous > at && left <= at && left > 0 && at - left <= 3).map(|at| at / 60)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn clock(utc: i64) -> Clock {
++        Clock { utc, day: utc.div_euclid(86400), midnight_utc: (utc.div_euclid(86400) + 1) * 86400 }
++    }
++
++    #[test]
++    fn restart_and_early_finish_follow_the_v1_example() {
++        let start = 18 * 3600;
++        let mut game = Sessions::default();
++        game.start(clock(start));
++        let end = start + 70 * 60;
++        game.start(clock(start + 1));
++        assert_eq!(game.active.as_ref().unwrap().end_utc, end);
++        let mut restored: Sessions = serde_json::from_slice(&serde_json::to_vec(&game).unwrap()).unwrap();
++        restored.reconcile(clock(start + 40 * 60));
++        assert_eq!(restored.left(start + 40 * 60), Some(30 * 60));
++        restored.finish(start + 60 * 60);
++        restored.finish(start + 60 * 60 + 1);
++        assert_eq!(restored.spent, 3600);
++        assert_eq!(restored.remaining(start + 3600), 600);
++        restored.change_budget(clock(start + 3600), |g| g.mode = Mode::Holidays);
++        assert_eq!(restored.remaining(start + 3600), 2400);
++        restored.change_budget(clock(start + 3600), |g| g.bonus += 900);
++        assert_eq!(restored.remaining(start + 3600), 3300);
++    }
++
++    #[test]
++    fn extension_supersedes_expiry_and_reduction_keeps_actual_spend() {
++        let mut game = Sessions::default();
++        game.start(clock(100));
++        game.change_budget(clock(700), |g| g.bonus += 900);
++        game.reconcile(clock(4300));
++        assert_eq!(game.left(4300), Some(900));
++        game.change_budget(clock(4400), |g| g.minutes[0] = 5);
++        assert_eq!(game.spent, 4300);
++        assert_eq!(game.left(4400), None);
++        game.reconcile(clock(10000));
++        assert_eq!(game.spent, 4300);
++        game.start(clock(10000));
++        assert!(game.active.is_none());
++    }
++
++    #[test]
++    fn expiry_charges_only_the_deadline_and_midnight_resets_the_daily_budget() {
++        let mut game = Sessions::default();
++        game.start(clock(1));
++        game.reconcile(clock(8000));
++        assert_eq!(game.spent, 4200);
++        game.change_budget(clock(8000), |g| g.bonus += 900);
++        game.start(clock(86381));
++        assert_eq!(game.left(86381), Some(19));
++        game.reconcile(clock(86400));
++        assert_eq!((game.spent, game.bonus, game.active.as_ref()), (0, 0, None));
++        assert_eq!(game.remaining(86400), 4200);
++    }
++
++    #[test]
++    fn warnings_skip_missed_thresholds() {
++        assert_eq!(warning(601, 600), Some(10));
++        assert_eq!(warning(601, 299), Some(5));
++        assert_eq!(warning(601, 24), None);
++        assert_eq!(warning(24, 0), None);
++        assert_eq!(warning(300, 299), None);
++    }
++}
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 36ee30a..e3be6b7 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -24,3 +24,5 @@ pub use smooth_shapes::{color, geom, rect, Rect};
+ 
+ /// The one place the product name lives.
+ pub const APP: &str = "Smooth";
++
++pub mod game_sessions;
+diff --git a/crates/core/src/pl.txt b/crates/core/src/pl.txt
+index 1652b73..f65123f 100644
+--- a/crates/core/src/pl.txt
++++ b/crates/core/src/pl.txt
+@@ -516,3 +516,43 @@ MB = MB
+ KB = KB
+ {}/s = {}/s
+ {} km/h = {} km/h
++Game sessions = Sesje gier
++Study = Nauka
++Holidays = Wakacje
++Start session = Rozpocznij sesję
++End session = Zakończ sesję
++End and close games = Zakończ i zamknij gry
++Ending the session will close the selected games. = Zakończenie sesji zamknie wybrane gry.
++Time left today = Czas pozostały na dziś
++Session in progress = Sesja trwa
++Parent settings = Ustawienia rodzica
++Create a PIN = Ustaw PIN
++Enter PIN = Wprowadź PIN
++Save PIN = Zapisz PIN
++Unlock = Odblokuj
++Save = Zapisz
++Done = Gotowe
++Minutes = Minuty
++Enter 4 to 12 digits = Wprowadź od 4 do 12 cyfr
++Incorrect PIN = Nieprawidłowy PIN
++Windows could not protect the PIN = Windows nie mógł zabezpieczyć PIN-u
++Windows could not read the PIN = Windows nie mógł odczytać PIN-u
++Daily limit (min) for {} = Limit dla trybu {}, min
++Enter a limit from 0 to 1440 minutes = Wprowadź limit od 0 do 1440 minut
++Extra time today = Dodatkowy czas na dziś
++Game rules = Lista gier
++Game executable = Plik wykonywalny gry
++Add .exe = Dodaj .exe
++Add folder = Dodaj folder
++Add this folder = Dodaj ten folder
++This rule covers every program in the folder and subfolders. = Reguła dotyczy wszystkich programów w folderze i podfolderach.
++Remove rule = Usuń regułę
++Add a game to enable blocking = Dodaj grę, aby włączyć blokowanie
++Set a PIN and add a game in Parent settings = Ustaw PIN i dodaj grę w ustawieniach rodzica
++Choose a game .exe or a folder inside a drive. Windows and Program Files roots are protected. = Wybierz .exe lub folder gry. Katalogi główne dysków oraz Windows i Program Files są chronione.
++Save your game. Time left: {} = Zapisz stan gry. Pozostało {}
++Windows could not close {} = Windows nie mógł zamknąć programu {}
++Could not save game sessions = Nie udało się zapisać sesji gier
++Could not read game sessions = Nie udało się odczytać sesji gier
++Windows process monitoring is unavailable = Monitorowanie procesów Windows jest niedostępne
++Could not change Smooth autostart = Nie udało się zmienić autostartu Smooth
+diff --git a/crates/core/src/ru.txt b/crates/core/src/ru.txt
+index 637ad4e..3b96c1c 100644
+--- a/crates/core/src/ru.txt
++++ b/crates/core/src/ru.txt
+@@ -516,3 +516,43 @@ Show on the bar = Показывать на панели
+ Tray icons = Значки области уведомлений
+ Volume mixer = Микшер громкости
+ active = загрузки
++Game sessions = Игровые сессии
++Study = Учёба
++Holidays = Каникулы
++Start session = Начать сессию
++End session = Завершить сессию
++End and close games = Завершить и закрыть игры
++Ending the session will close the selected games. = Выбранные игры будут закрыты.
++Time left today = Остаток на сегодня
++Session in progress = Сессия идёт
++Parent settings = Родительские настройки
++Create a PIN = Придумайте PIN
++Enter PIN = Введите PIN
++Save PIN = Сохранить PIN
++Unlock = Открыть
++Save = Сохранить
++Done = Готово
++Minutes = Минуты
++Enter 4 to 12 digits = Введите от 4 до 12 цифр
++Incorrect PIN = Неверный PIN
++Windows could not protect the PIN = Windows не удалось защитить PIN
++Windows could not read the PIN = Windows не удалось прочитать PIN
++Daily limit (min) for {} = Лимит «{}», мин
++Enter a limit from 0 to 1440 minutes = Введите лимит от 0 до 1440 минут
++Extra time today = Добавка на сегодня
++Game rules = Список игр
++Game executable = Игровой файл
++Add .exe = Добавить .exe
++Add folder = Добавить папку
++Add this folder = Добавить эту папку
++This rule covers every program in the folder and subfolders. = Правило охватывает все программы в папке и подпапках.
++Remove rule = Удалить правило
++Add a game to enable blocking = Добавьте игру, чтобы включить блокировку
++Set a PIN and add a game in Parent settings = Откройте замок, задайте PIN и добавьте игру
++Choose a game .exe or a folder inside a drive. Windows and Program Files roots are protected. = Выберите .exe или папку с игрой. Корни дисков, Windows и Program Files защищены.
++Save your game. Time left: {} = Сохраните игру. Осталось {}
++Windows could not close {} = Windows не удалось закрыть {}
++Could not save game sessions = Не удалось сохранить игровые сессии
++Could not read game sessions = Не удалось прочитать игровые сессии
++Windows process monitoring is unavailable = Проверка процессов Windows недоступна
++Could not change Smooth autostart = Не удалось изменить автозапуск Smooth
+diff --git a/crates/platform/src/game_sessions.rs b/crates/platform/src/game_sessions.rs
+new file mode 100644
+index 0000000..fdc4d2e
+--- /dev/null
++++ b/crates/platform/src/game_sessions.rs
+@@ -0,0 +1,521 @@
++//! Windows process enforcement and local services for game sessions.
++use crate::{util, wins};
++use smooth_core::date::Date;
++use smooth_core::game_sessions::{Clock, Rule};
++use std::collections::{HashMap, HashSet};
++use std::path::Path;
++use std::sync::{Arc, Condvar, Mutex};
++use std::time::{Duration, Instant};
++use windows::core::{w, BOOL, PWSTR};
++use windows::Win32::Foundation::*;
++use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
++use windows::Win32::Security::Cryptography::*;
++use windows::Win32::System::Diagnostics::ToolHelp::*;
++use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
++use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
++use windows::Win32::System::Threading::*;
++use windows::Win32::System::Time::*;
++use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, KNOWN_FOLDER_FLAG};
++use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetShellWindow};
++
++const POLL: Duration = Duration::from_secs(2);
++const GRACE: Duration = Duration::from_secs(3);
++
++pub fn clock() -> Clock {
++    const EPOCH: i64 = 11_644_473_600;
++    let utc = util::now();
++    let local = util::to_local(utc);
++    let date = Date::of(local);
++    let next = date.add(1);
++    let wall = SYSTEMTIME { wYear: next.y as u16, wMonth: next.m as u16, wDay: next.d as u16, ..Default::default() };
++    let mut time = SYSTEMTIME::default();
++    let mut ft = FILETIME::default();
++    let converted = unsafe { TzSpecificLocalTimeToSystemTimeEx(None, &wall, &mut time).and_then(|_| SystemTimeToFileTime(&time, &mut ft)) };
++    let end = ((u64::from(ft.dwHighDateTime) << 32 | u64::from(ft.dwLowDateTime)) / 10_000_000) as i64 - EPOCH;
++    // Some zones change the clock at midnight. In that case the first instant
++    // of the new date can be after 00:00 on the wall clock.
++    let midnight_utc = if converted.is_ok() && end > utc && Date::of(util::to_local(end - 1)) == date && Date::of(util::to_local(end)) != date {
++        end
++    } else {
++        let (mut lo, mut hi) = (utc, utc + 30 * 3600);
++        while hi - lo > 1 {
++            let mid = lo + (hi - lo) / 2;
++            if Date::of(util::to_local(mid)) == date {
++                lo = mid;
++            } else {
++                hi = mid;
++            }
++        }
++        hi
++    };
++    Clock { utc, day: date.days(), midnight_utc }
++}
++
++pub fn protect_pin(pin: &[u8]) -> windows::core::Result<Vec<u8>> {
++    let source = CRYPT_INTEGER_BLOB { cbData: pin.len() as u32, pbData: pin.as_ptr().cast_mut() };
++    let mut out = CRYPT_INTEGER_BLOB::default();
++    unsafe {
++        CryptProtectData(&source, w!("Smooth game sessions"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
++        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
++        let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
++        Ok(bytes)
++    }
++}
++
++pub fn verify_pin(pin: &[u8], protected: &[u8]) -> windows::core::Result<bool> {
++    let source = CRYPT_INTEGER_BLOB { cbData: protected.len() as u32, pbData: protected.as_ptr().cast_mut() };
++    let mut out = CRYPT_INTEGER_BLOB::default();
++    unsafe {
++        CryptUnprotectData(&source, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
++        let bytes = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
++        let same = bytes.len() == pin.len() && bytes.iter().zip(pin).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0;
++        for byte in bytes {
++            std::ptr::write_volatile(byte, 0);
++        }
++        let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
++        Ok(same)
++    }
++}
++
++fn normalized(path: &str) -> Vec<u16> {
++    let mut path = path.replace('/', "\\");
++    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
++        path = format!(r"\\{unc}");
++    } else if let Some(dos) = path.strip_prefix(r"\\?\") {
++        path = dos.to_string();
++    }
++    path.trim_end_matches('\\').encode_utf16().collect()
++}
++
++fn equal(a: &[u16], b: &[u16]) -> bool {
++    unsafe { CompareStringOrdinal(a, b, true) == CSTR_EQUAL }
++}
++
++fn within(folder: &[u16], path: &[u16]) -> bool {
++    path.get(folder.len()) == Some(&(b'\\' as u16)) && equal(folder, &path[..folder.len()])
++}
++
++pub fn same_path(a: &str, b: &str) -> bool {
++    equal(&normalized(a), &normalized(b))
++}
++
++struct Paths {
++    windows: Vec<u16>,
++    program_files: Vec<Vec<u16>>,
++}
++
++impl Paths {
++    fn new() -> Option<Self> {
++        let mut buf = vec![0; 32768];
++        let len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
++        if len == 0 || len >= buf.len() {
++            return None;
++        }
++        let windows = canonical(&String::from_utf16_lossy(&buf[..len]))?;
++        let program_files = [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86]
++            .iter()
++            .filter_map(|id| unsafe { SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok() })
++            .map(util::take)
++            .map(|p| canonical(&p).unwrap_or(p))
++            .map(|p| normalized(&p))
++            .collect();
++        Some(Self { windows: normalized(&windows), program_files })
++    }
++
++    fn protected(&self, path: &[u16]) -> bool {
++        equal(&self.windows, path) || within(&self.windows, path)
++    }
++
++    fn permits(&self, rule: &Rule) -> bool {
++        let path = Path::new(&rule.path);
++        let name = normalized(&rule.path);
++        path.is_absolute()
++            && path.parent().is_some()
++            && !self.protected(&name)
++            && if rule.folder {
++                !self.program_files.iter().any(|root| equal(root, &name))
++            } else {
++                path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
++            }
++    }
++}
++
++fn canonical(path: &str) -> Option<String> {
++    std::fs::canonicalize(path).ok()?.into_os_string().into_string().ok()
++}
++
++pub fn rule(path: &str, folder: bool) -> Option<Rule> {
++    let resolved = canonical(path)?;
++    let display = String::from_utf16(&normalized(&resolved)).ok()?;
++    let rule = Rule { path: display, folder };
++    let meta = std::fs::metadata(resolved).ok()?;
++    ((if folder { meta.is_dir() } else { meta.is_file() }) && Paths::new()?.permits(&rule)).then_some(rule)
++}
++
++struct Handle(HANDLE);
++impl Drop for Handle {
++    fn drop(&mut self) {
++        unsafe { let _ = CloseHandle(self.0); }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++struct Identity {
++    pid: u32,
++    created: u64,
++}
++
++fn session(pid: u32) -> Option<u32> {
++    let mut id = 0;
++    unsafe { ProcessIdToSessionId(pid, &mut id) }.ok()?;
++    Some(id)
++}
++
++fn identity(pid: u32, handle: &Handle) -> Option<Identity> {
++    let (mut created, mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
++    unsafe { GetProcessTimes(handle.0, &mut created, &mut exit, &mut kernel, &mut user) }.ok()?;
++    Some(Identity { pid, created: u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime) })
++}
++
++fn image(handle: &Handle, buf: &mut [u16]) -> Option<String> {
++    let mut size = buf.len() as u32;
++    unsafe { QueryFullProcessImageNameW(handle.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size) }.ok()?;
++    String::from_utf16(&buf[..size as usize]).ok()
++}
++
++fn eligible(handle: &Handle) -> bool {
++    let mut critical = BOOL::default();
++    unsafe { IsProcessCritical(handle.0, &mut critical) }.is_ok() && !critical.as_bool()
++}
++
++#[derive(Clone)]
++struct MatchRule {
++    path: Vec<u16>,
++    folder: bool,
++}
++
++impl MatchRule {
++    fn matches(&self, path: &[u16]) -> bool {
++        if self.folder { within(&self.path, path) } else { equal(&self.path, path) }
++    }
++}
++
++#[derive(Default)]
++struct Policy {
++    rules: Vec<Rule>,
++    revision: u64,
++    // Invalidates all old work even if a session starts and ends between two scans.
++    epoch: u64,
++    stopped: bool,
++}
++
++#[derive(Debug)]
++pub enum Event {
++    Blocked(u64),
++    LeftOpen(u64, String),
++    Unavailable,
++}
++
++#[derive(Clone, Copy)]
++enum Pending {
++    Grace(Instant),
++    Verify,
++    Reported,
++}
++
++pub struct Watcher {
++    shared: Arc<(Mutex<Policy>, Condvar)>,
++}
++
++impl Watcher {
++    pub fn spawn(post: impl Fn(Event) + Send + 'static) -> std::io::Result<Self> {
++        let shared = Arc::new((Mutex::new(Policy::default()), Condvar::new()));
++        let worker = shared.clone();
++        std::thread::Builder::new().name("game sessions".into()).spawn(move || watch(&worker, &post))?;
++        Ok(Self { shared })
++    }
++
++    /// The change and its resulting enforcement policy become visible together.
++    pub fn update(&self, force: bool, commit: impl FnOnce() -> Vec<Rule>) {
++        let (mutex, wake) = &*self.shared;
++        let mut policy = mutex.lock().unwrap();
++        let rules = commit();
++        if policy.rules != rules || force {
++            if rules.is_empty() || policy.rules.is_empty() {
++                policy.epoch = policy.epoch.wrapping_add(1);
++            }
++            policy.rules = rules;
++            policy.revision = policy.revision.wrapping_add(1);
++            wake.notify_one();
++        }
++    }
++
++    pub fn current(&self, revision: u64) -> bool {
++        let policy = self.shared.0.lock().unwrap();
++        !policy.rules.is_empty() && policy.revision == revision
++    }
++}
++
++impl Drop for Watcher {
++    fn drop(&mut self) {
++        let mut policy = self.shared.0.lock().unwrap();
++        policy.stopped = true;
++        self.shared.1.notify_one();
++    }
++}
++
++fn watch(shared: &(Mutex<Policy>, Condvar), post: &dyn Fn(Event)) {
++    let own = std::process::id();
++    let (Some(session_id), Some(paths)) = (session(own), Paths::new()) else {
++        post(Event::Unavailable);
++        return;
++    };
++    let (mutex, wake) = shared;
++    let mut pending = HashMap::new();
++    let (mut revision, mut epoch) = (0, 0);
++    let mut due = Instant::now();
++    loop {
++        let mut policy = mutex.lock().unwrap();
++        while !policy.stopped && (policy.rules.is_empty() || (policy.revision == revision && due > Instant::now())) {
++            if policy.rules.is_empty() {
++                pending.clear();
++                policy = wake.wait(policy).unwrap();
++            } else {
++                let left = due.saturating_duration_since(Instant::now());
++                policy = wake.wait_timeout(policy, left).unwrap().0;
++            }
++        }
++        if policy.stopped {
++            break;
++        }
++        revision = policy.revision;
++        if epoch != policy.epoch {
++            epoch = policy.epoch;
++            pending.clear();
++        }
++        let rules: Vec<_> = policy.rules.iter().filter(|r| paths.permits(r)).map(|r| MatchRule { path: normalized(&r.path), folder: r.folder }).collect();
++        drop(policy);
++
++        if !rules.is_empty() {
++            sweep(mutex, revision, session_id, &paths, &rules, &mut pending, post);
++        }
++        due = pending.values().filter_map(|p| match p {
++            Pending::Grace(at) => Some(*at),
++            _ => None,
++        }).fold(Instant::now() + POLL, Instant::min).max(Instant::now() + Duration::from_millis(10));
++    }
++}
++
++fn sweep(mutex: &Mutex<Policy>, revision: u64, session_id: u32, paths: &Paths, rules: &[MatchRule], pending: &mut HashMap<Identity, Pending>, post: &dyn Fn(Event)) {
++    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
++        return;
++    };
++    let snapshot = Handle(snapshot);
++    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
++    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_ok();
++    let mut seen = HashSet::new();
++    let mut buf = vec![0; 32768];
++    let own = std::process::id();
++    let shell = wins::pid(unsafe { GetShellWindow() });
++    while more {
++        let pid = entry.th32ProcessID;
++        more = unsafe { Process32NextW(snapshot.0, &mut entry) }.is_ok();
++        if pid == 0 || pid == own || pid == shell || session(pid) != Some(session_id) {
++            continue;
++        }
++        let Ok(query) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { continue };
++        let query = Handle(query);
++        let Some(path) = image(&query, &mut buf) else { continue };
++        let normalized_path = normalized(&path);
++        if paths.protected(&normalized_path) || !rules.iter().any(|r| r.matches(&normalized_path)) || !eligible(&query) {
++            continue;
++        }
++        let Some(id) = identity(pid, &query) else { continue };
++        seen.insert(id);
++        let policy = mutex.lock().unwrap();
++        if policy.stopped || policy.revision != revision {
++            return;
++        }
++        // OpenProcess and the subsequent check use the same process handle, so a reused
++        // PID cannot cause termination of another process.
++        match pending.get(&id).copied() {
++            None => {
++                request_close(pid);
++                pending.insert(id, Pending::Grace(Instant::now() + GRACE));
++                post(Event::Blocked(revision));
++            }
++            Some(Pending::Grace(at)) if at <= Instant::now() => {
++                let force = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid) }.ok().map(Handle);
++                if let Some(force) = force.filter(|h| identity(pid, h) == Some(id) && eligible(h)) {
++                    if unsafe { TerminateProcess(force.0, 1) }.is_ok() {
++                        pending.insert(id, Pending::Verify);
++                        continue;
++                    }
++                }
++                report(query.0, revision, path, pending, id, post);
++            }
++            Some(Pending::Verify) => report(query.0, revision, path, pending, id, post),
++            _ => {}
++        }
++    }
++    pending.retain(|id, _| seen.contains(id));
++}
++
++fn report(query: HANDLE, revision: u64, path: String, pending: &mut HashMap<Identity, Pending>, id: Identity, post: &dyn Fn(Event)) {
++    let mut code = 0;
++    if unsafe { GetExitCodeProcess(query, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32 {
++        post(Event::LeftOpen(revision, path));
++    }
++    pending.insert(id, Pending::Reported);
++}
++
++fn request_close(pid: u32) {
++    unsafe extern "system" fn close(h: HWND, pid: LPARAM) -> BOOL {
++        if wins::pid(h) == pid.0 as u32 {
++            wins::close(util::id(h));
++        }
++        true.into()
++    }
++    unsafe { let _ = EnumWindows(Some(close), LPARAM(pid as isize)); }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rules_match_a_full_path_and_respect_directory_boundaries() {
++        let folder = MatchRule { path: normalized(r"D:\Games"), folder: true };
++        assert!(folder.matches(&normalized(r"d:\games\subfolder\game.exe")));
++        assert!(!folder.matches(&normalized(r"D:\GamesBackup\game.exe")));
++        assert!(!folder.matches(&normalized(r"D:\Games")));
++        let file = MatchRule { path: normalized(r"D:\Games\Игра.exe"), folder: false };
++        assert!(file.matches(&normalized(r"\\?\d:\GAMES\игра.EXE")));
++        assert!(!file.matches(&normalized(r"D:\Games\other\Игра.exe")));
++    }
++
++    #[test]
++    fn unsafe_roots_and_windows_executables_are_rejected() {
++        let paths = Paths { windows: normalized(r"C:\Windows"), program_files: vec![normalized(r"C:\Program Files")] };
++        assert!(!paths.permits(&Rule { path: r"D:\".into(), folder: true }));
++        assert!(!paths.permits(&Rule { path: r"c:\windows\explorer.exe".into(), folder: false }));
++        assert!(!paths.permits(&Rule { path: r"C:\Program Files".into(), folder: true }));
++        assert!(paths.permits(&Rule { path: r"C:\Program Files\Game".into(), folder: true }));
++    }
++
++    #[test]
++    #[ignore = "spawned by the Windows enforcement test"]
++    fn process_probe() {
++        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
++        use windows::Win32::UI::WindowsAndMessaging::*;
++
++        unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
++            if msg == WM_CLOSE || msg == WM_SYSCOMMAND && w.0 & 0xfff0 == SC_CLOSE as usize {
++                if std::env::var_os("SMOOTH_TEST_GAME_GRACEFUL").is_some() {
++                    unsafe { PostQuitMessage(0) };
++                }
++                return LRESULT(0);
++            }
++            unsafe { DefWindowProcW(h, msg, w, l) }
++        }
++
++        let Some(ready) = std::env::var_os("SMOOTH_TEST_GAME_READY") else { return };
++        unsafe {
++            let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
++            let name = w!("SmoothGameSessionTest");
++            let class = WNDCLASSW { hInstance: instance, lpfnWndProc: Some(proc), lpszClassName: name, ..Default::default() };
++            assert_ne!(RegisterClassW(&class), 0);
++            let _window = CreateWindowExW(WINDOW_EX_STYLE(0), name, name, WS_OVERLAPPEDWINDOW, 0, 0, 200, 150, None, None, Some(instance), None).unwrap();
++            std::fs::write(ready, b"ready").unwrap();
++            let mut msg = MSG::default();
++            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
++                DispatchMessageW(&msg);
++            }
++        }
++    }
++
++    #[test]
++    fn windows_enforces_the_rule_and_cancels_pending_termination() {
++        use std::process::{Child, Command, ExitStatus, Stdio};
++        use std::sync::mpsc;
++
++        struct Fixture(Child);
++        impl Drop for Fixture {
++            fn drop(&mut self) {
++                let _ = self.0.kill();
++                let _ = self.0.wait();
++            }
++        }
++
++        fn wait_for<T>(max: Duration, mut check: impl FnMut() -> Option<T>) -> T {
++            let end = Instant::now() + max;
++            loop {
++                if let Some(result) = check() {
++                    return result;
++                }
++                assert!(Instant::now() < end, "Windows game-session probe timed out");
++                std::thread::sleep(Duration::from_millis(25));
++            }
++        }
++
++        fn exit(child: &mut Fixture) -> ExitStatus {
++            wait_for(Duration::from_secs(8), || child.0.try_wait().unwrap())
++        }
++
++        let dir = std::env::temp_dir().join(format!("smooth-game-test-{}", std::process::id()));
++        let blocked = dir.join("Games");
++        let allowed = dir.join("GamesBackup");
++        std::fs::create_dir_all(&blocked).unwrap();
++        std::fs::create_dir_all(&allowed).unwrap();
++        let executable = std::env::current_exe().unwrap();
++        for folder in [&blocked, &allowed] {
++            std::fs::copy(&executable, folder.join("probe.exe")).unwrap();
++        }
++        let start = |folder: &Path, tag: &str, graceful: bool| {
++            let ready = dir.join(tag);
++            let _ = std::fs::remove_file(&ready);
++            let mut command = Command::new(folder.join("probe.exe"));
++            command.args(["--ignored", "--exact", "game_sessions::tests::process_probe"]);
++            command.env("SMOOTH_TEST_GAME_READY", &ready).env_remove("SMOOTH_TEST_GAME_GRACEFUL");
++            if graceful {
++                command.env("SMOOTH_TEST_GAME_GRACEFUL", "1");
++            }
++            let child = Fixture(command.stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap());
++            wait_for(Duration::from_secs(8), || ready.exists().then_some(()));
++            child
++        };
++
++        let (tx, rx) = mpsc::channel();
++        let watcher = Watcher::spawn(move |event| { let _ = tx.send(event); }).unwrap();
++        let rule = rule(blocked.to_str().unwrap(), true).unwrap();
++        let mut sibling = start(&allowed, "sibling", false);
++        let mut graceful = start(&blocked, "graceful", true);
++        watcher.update(false, || vec![rule.clone()]);
++        assert!(matches!(rx.recv_timeout(Duration::from_secs(8)), Ok(Event::Blocked(_))));
++        assert!(exit(&mut graceful).success());
++
++        // The watcher sees a new instance while the same rule is still in effect.
++        let mut stubborn = start(&blocked, "stubborn", false);
++        assert!(matches!(rx.recv_timeout(Duration::from_secs(8)), Ok(Event::Blocked(_))));
++        watcher.update(false, Vec::new);
++        std::thread::sleep(GRACE + Duration::from_millis(300));
++        assert!(stubborn.0.try_wait().unwrap().is_none());
++
++        watcher.update(false, || vec![rule]);
++        assert!(matches!(rx.recv_timeout(Duration::from_secs(8)), Ok(Event::Blocked(_))));
++        assert_eq!(exit(&mut stubborn).code(), Some(1));
++        assert!(sibling.0.try_wait().unwrap().is_none());
++
++        drop((watcher, sibling, graceful, stubborn));
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn pin_is_protected_and_round_trips() {
++        let pin = b"041521";
++        let protected = protect_pin(pin).unwrap();
++        assert_ne!(protected, pin);
++        assert!(verify_pin(pin, &protected).unwrap());
++        assert!(!verify_pin(b"041522", &protected).unwrap());
++    }
++}
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index 712b536..a275282 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -29,3 +29,5 @@ use std::sync::Arc;
+ pub type Post<T> = Arc<dyn Fn(T) + Send + Sync>;
+ 
+ pub use windows::core::{Error, Result};
++
++pub mod game_sessions;
+diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
+index cfe60ea..4a5997b 100644
+--- a/crates/shell/src/acts.rs
++++ b/crates/shell/src/acts.rs
+@@ -54,6 +54,7 @@ impl App {
+                 }
+             }
+             Act::Close => self.close(true),
++            Act::GameSession(action) => self.game_action(action),
+ 
+             Act::App(id) => self.app(&id, at.monitor),
+             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),
+@@ -503,13 +504,16 @@ impl App {
+ 
+     /// Enter in a field, or the button next to it.
+     pub fn submit(&mut self, f: Field) {
++        if matches!(f, Field::GamePin | Field::GameLimit(_)) {
++            return self.game_submit(f);
++        }
+         let text = self.st.draft(f).trim().to_string();
+         let clear = |a: &mut App| {
+             a.st.drafts.insert(f, TextBox::default());
+             a.dirty |= topic::EDIT;
+         };
+         match f {
+-            Field::Search | Field::Filter | Field::Clips => {}
++            Field::Search | Field::Filter | Field::Clips | Field::GamePin | Field::GameLimit(_) => {}
+             Field::Todo | Field::Agenda => {
+                 let today = self.st.today();
+                 let Some(e) = quickadd::parse(&text, today) else { return };
+@@ -589,6 +593,9 @@ impl App {
+     /// Fields that hold a setting take effect when they are left.
+     pub fn commit_field(&mut self) {
+         let Some(f) = self.st.field else { return };
++        if f.secret() {
++            return;
++        }
+         let t = self.st.draft(f).trim().to_string();
+         match f {
+             Field::Name => self.set(|c| c.general.name = t),
+diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
+index 7ddb0b3..fa3e322 100644
+--- a/crates/shell/src/app.rs
++++ b/crates/shell/src/app.rs
+@@ -38,6 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
+ pub enum Tick {
+     Minute,
+     Second,
++    Games,
+     Stats,
+     /// Something the pill shows has run out.
+     Pill,
+@@ -148,6 +149,10 @@ pub struct App {
+     pub motion: Motion,
+     pub run: Run,
+     pub link: Link,
++    pub(crate) games_watch: Option<os::game_sessions::Watcher>,
++    pub(crate) game_left: Option<i64>,
++    pub(crate) game_opened: Option<Instant>,
++    pub(crate) game_picker: u64,
+     rx: Receiver<Msg>,
+     host: isize,
+     pub to: Services,
+@@ -245,6 +250,15 @@ impl App {
+         st.battery = power::battery();
+         st.claude_ready = crate::install::claude_ready();
+         st.autostart = crate::install::autostart();
++        let games_watch = if run.hands_off {
++            None
++        } else {
++            st.games = crate::game_sessions::View::load();
++            let post = link.clone();
++            let watcher = os::game_sessions::Watcher::spawn(move |event| post.send(Msg::GameProcess(event))).ok();
++            st.games.unavailable = watcher.is_none();
++            watcher
++        };
+         let to = Services {
+             audio: audio::start(link.post(Msg::Sound)),
+             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
+@@ -263,6 +277,10 @@ impl App {
+             link,
+             rx,
+             host,
++            games_watch,
++            game_left: None,
++            game_opened: None,
++            game_picker: 0,
+             to,
+             screens: vec![],
+             shown: Shown::default(),
+@@ -331,6 +349,7 @@ impl App {
+         if !a.st.cfg.general.welcomed && !run.hands_off {
+             a.open(What::Welcome(0), None, None);
+         }
++        a.game_refresh(true);
+         Ok(a)
+     }
+ 
+@@ -511,7 +530,9 @@ impl App {
+ 
+     fn tick(&mut self, t: Tick) {
+         match t {
++            Tick::Games => self.game_refresh(false),
+             Tick::Minute => {
++                self.game_refresh(false);
+                 self.st.now = util::local_now();
+                 self.dirty |= topic::CLOCK | topic::AGENDA;
+                 self.power();
+@@ -678,6 +699,9 @@ impl App {
+                     return;
+                 }
+                 // Clicking anywhere else closes what is open.
++                if !on && self.st.games.picker.is_some() {
++                    return;
++                }
+                 if !on && !self.soft && self.shown.panel.is_some() && !matches!(self.panel(), Some(What::Switcher | What::Welcome(_))) {
+                     self.close(false);
+                 } else if !on {
+@@ -706,6 +730,7 @@ impl App {
+             }
+             Ev::Display => self.after(Tick::Display, 400),
+             Ev::Resumed => {
++                self.game_refresh(true);
+                 self.after(Tick::Display, 800);
+                 self.after(Tick::Minute, 0);
+                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
+@@ -841,6 +866,8 @@ impl App {
+     pub fn message(&mut self, m: Msg) {
+         let st = &mut self.st;
+         match m {
++            Msg::GameProcess(event) => self.game_event(event),
++            Msg::GamePath(id, folder, path) => self.game_path(id, folder, path),
+             Msg::Key(k) => self.key(k),
+             Msg::Players(players) => {
+                 st.players = players;
+@@ -1162,6 +1189,7 @@ impl App {
+         let _ = self.to.light.send(power::Cmd::Refresh);
+     }
+     pub fn start_over(&mut self) {
++        self.game_reset();
+         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
+         self.grab = crate::input::Grab::None;
+         self.gfx.recover();
+@@ -1397,6 +1425,7 @@ impl App {
+         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
+         let shot = st.shot.is_some_and(|s| s.until > now);
+         st.volume_until.is_some_and(|t| t > now) || !full && (shot || st.toast.as_ref().is_some_and(|t| t.until > now) || code)
++            || st.toast.as_ref().is_some_and(|t| t.to == To::GameSessions && t.until > now)
+     }
+     /// Where the pointer is on the desktop. Automatic checks only pretend to have one.
+     pub fn pointer(&self) -> (i32, i32) {
+@@ -1492,6 +1521,9 @@ impl App {
+             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
+         });
+         let fresh = self.panel() != Some(&what);
++        if fresh && self.panel() == Some(&What::GameSessions) {
++            self.game_reset();
++        }
+         let was = std::mem::take(&mut self.soft);
+         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
+         self.passing = None;
+@@ -1520,6 +1552,9 @@ impl App {
+     }
+     /// Open by pointing: no keyboard, and it leaves with the pointer.
+     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
++        if self.panel() == Some(&What::GameSessions) {
++            self.game_reset();
++        }
+         self.shown.panel = Some(Panel { what, monitor, from });
+         self.shown.tip = None;
+         self.soft = true;
+@@ -1541,6 +1576,7 @@ impl App {
+                 }
+             }
+             What::Clips => self.open_clips(),
++            What::GameSessions => self.game_refresh(false),
+             What::Home => {
+                 self.st.day = self.st.today();
+                 self.st.now = util::local_now();
+@@ -1591,6 +1627,9 @@ impl App {
+         self.commit_field();
+         self.set_field(None);
+         self.forget_password();
++        if p.what == What::GameSessions {
++            self.game_reset();
++        }
+         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
+             self.set(|c| c.general.welcomed = true);
+         }
+diff --git a/crates/shell/src/game_sessions.rs b/crates/shell/src/game_sessions.rs
+new file mode 100644
+index 0000000..faa7eff
+--- /dev/null
++++ b/crates/shell/src/game_sessions.rs
+@@ -0,0 +1,328 @@
++//! UI actions and persistence for daily game sessions.
++use crate::app::{file, App, Tick};
++use crate::jobs::Msg;
++use crate::state::{Field, To, What};
++use crate::views::topic;
++use smooth_core::edit::TextBox;
++use smooth_core::game_sessions::{warning, Clock, Mode, Sessions};
++use smooth_core::i18n::tr;
++use smooth_core::store;
++use smooth_platform::game_sessions as os;
++use smooth_platform::util;
++use std::time::{Duration, Instant};
++
++#[derive(Clone)]
++pub enum Action {
++    Start,
++    AskEnd,
++    End,
++    CancelEnd,
++    Lock,
++    Done,
++    Mode(Mode),
++    Bonus(i64),
++    Choose(bool),
++    AddFolder,
++    CancelFolder,
++    Autostart(bool),
++    Remove(usize),
++}
++
++#[derive(Default)]
++pub struct View {
++    pub data: Sessions,
++    pub asked_pin: bool,
++    pub unlocked: bool,
++    pub confirm_end: bool,
++    pub folder: Option<String>,
++    pub picker: Option<u64>,
++    pub error: Option<String>,
++    pub storage_failed: bool,
++    pub unavailable: bool,
++    pub autostart: bool,
++}
++
++impl View {
++    pub fn load() -> Self {
++        match std::fs::read(file("game-sessions.json")) {
++            Ok(raw) => match serde_json::from_slice(&raw) {
++                Ok(data) => Self { data, ..Self::default() },
++                Err(_) => Self { storage_failed: true, ..Self::default() },
++            },
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
++            Err(_) => Self { storage_failed: true, ..Self::default() },
++        }
++    }
++
++    pub fn ready(&self) -> bool {
++        !self.data.pin.is_empty() && !self.data.rules.is_empty() && !self.unavailable
++    }
++}
++
++impl App {
++    pub fn game_reset(&mut self) {
++        let v = &mut self.st.games;
++        (v.unlocked, v.asked_pin, v.confirm_end, v.folder, v.picker, v.error) = (false, false, false, None, None, None);
++        if matches!(self.st.field, Some(Field::GamePin | Field::GameLimit(_))) {
++            self.set_field(None);
++        }
++        for f in [Field::GamePin, Field::GameLimit(Mode::Study), Field::GameLimit(Mode::Holidays)] {
++            self.st.drafts.remove(&f);
++        }
++        self.dirty |= topic::GAMES | topic::EDIT;
++    }
++
++    pub fn game_refresh(&mut self, force: bool) {
++        let clock = os::clock();
++        let before = self.st.games.data.active.is_some();
++        let left = self.game_left.take();
++        self.game_change(clock, force, |g| g.reconcile(clock));
++        let current = self.st.games.data.left(clock.utc).filter(|x| *x > 0);
++        if let Some(minutes) = left.zip(current).and_then(|(old, new)| warning(old, new)) {
++            let time = tr("{} min").replace("{}", &minutes.to_string());
++            let text = tr("Save your game. Time left: {}").replace("{}", &time);
++            self.game_notice(tr("Game sessions"), &text);
++            if !self.covered.is_empty() {
++                unsafe { let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK); }
++            }
++        }
++        if before && current.is_none() {
++            self.st.games.confirm_end = false;
++        }
++        self.game_left = current;
++        if current.is_some() || self.st.games.data.active.is_some() {
++            self.after(Tick::Games, 1000);
++            self.dirty |= topic::GAMES;
++        } else {
++            self.cancel(Tick::Games);
++        }
++    }
++
++    fn game_notice(&mut self, title: &str, body: &str) {
++        self.say(title, body);
++        if let Some(toast) = &mut self.st.toast {
++            toast.to = To::GameSessions;
++        }
++    }
++
++    fn game_change(&mut self, clock: Clock, force: bool, change: impl FnOnce(&mut Sessions)) -> bool {
++        let v = &mut self.st.games;
++        if v.storage_failed || self.run.hands_off {
++            return false;
++        }
++        let mut next = v.data.clone();
++        next.reconcile(clock);
++        change(&mut next);
++        if next == v.data && !force {
++            return true;
++        }
++        let mut saved = true;
++        let commit = || {
++            if next != v.data {
++                if let Err(e) = store::save(&file("game-sessions.json"), &next) {
++                    eprintln!("cannot save game sessions: {e}");
++                    v.error = Some(tr("Could not save game sessions").to_string());
++                    saved = false;
++                } else {
++                    v.data = next;
++                }
++            }
++            if v.data.pin.is_empty() || v.data.day == clock.day && v.data.active.as_ref().is_some_and(|a| a.end_utc > clock.utc) {
++                vec![]
++            } else {
++                v.data.rules.clone()
++            }
++        };
++        if let Some(watch) = &self.games_watch {
++            watch.update(force, commit);
++        } else {
++            commit();
++        }
++        self.dirty |= topic::GAMES;
++        saved
++    }
++
++    pub fn game_action(&mut self, action: Action) {
++        if self.panel() != Some(&What::GameSessions) || self.st.games.storage_failed {
++            return;
++        }
++        if self.st.games.picker.is_some() && !matches!(action, Action::Done) {
++            return;
++        }
++        self.st.games.error = None;
++        let clock = os::clock();
++        self.dirty |= topic::GAMES;
++        match action {
++            Action::Start if self.st.games.ready() => {
++                self.game_change(clock, false, |g| {
++                    if !g.rules.is_empty() {
++                        g.start(clock);
++                    }
++                });
++            }
++            Action::AskEnd if self.st.games.data.active.is_some() => self.st.games.confirm_end = true,
++            Action::End if self.st.games.confirm_end => {
++                self.game_change(clock, false, |g| g.finish(clock.utc));
++                self.st.games.confirm_end = false;
++            }
++            Action::CancelEnd => self.st.games.confirm_end = false,
++            Action::Lock if !self.st.games.unlocked => {
++                self.st.games.asked_pin = true;
++                self.set_field(Some(Field::GamePin));
++            }
++            Action::Done => self.game_reset(),
++            action if self.st.games.unlocked => match action {
++                Action::Mode(mode) => {
++                    self.game_change(clock, false, |g| g.change_budget(clock, |g| g.mode = mode));
++                }
++                Action::Bonus(seconds @ (900 | 1800)) => {
++                    self.game_change(clock, false, |g| g.change_budget(clock, |g| g.bonus = g.bonus.saturating_add(seconds)));
++                }
++                Action::Choose(folder) if self.st.games.picker.is_none() => {
++                    self.game_picker = self.game_picker.wrapping_add(1);
++                    let request = self.game_picker;
++                    self.st.games.picker = Some(request);
++                    let link = self.link.clone();
++                    let owner = self.shown.panel.as_ref().and_then(|p| self.screen(p.monitor)).map(|s| s.input);
++                    util::thread("choose game", move || link.send(Msg::GamePath(request, folder, crate::pick::game(owner, folder))));
++                }
++                Action::Autostart(on) => {
++                    if crate::install::set_autostart(on).is_err() {
++                        self.st.games.error = Some(tr("Could not change Smooth autostart").into());
++                    }
++                    self.st.games.autostart = crate::install::current_autostart();
++                    self.st.autostart = crate::install::autostart();
++                }
++                Action::CancelFolder => self.st.games.folder = None,
++                Action::AddFolder => {
++                    if let Some(path) = self.st.games.folder.take() {
++                        self.add_game_rule(&path, true);
++                    }
++                }
++                Action::Remove(i) => {
++                    self.game_change(clock, false, |g| {
++                        if i < g.rules.len() {
++                            g.rules.remove(i);
++                        }
++                    });
++                }
++                _ => {}
++            },
++            _ => {}
++        }
++        self.game_left = self.st.games.data.left(clock.utc);
++        self.game_refresh(false);
++    }
++
++    pub fn game_submit(&mut self, field: Field) {
++        if self.panel() != Some(&What::GameSessions) || self.st.games.storage_failed {
++            return;
++        }
++        let v = &mut self.st.games;
++        v.error = None;
++        self.dirty |= topic::GAMES | topic::EDIT;
++        let clock = os::clock();
++        match field {
++            Field::GamePin if v.asked_pin && !v.unlocked => {
++                let mut pin = self.st.drafts.remove(&field).unwrap_or_default().text.into_bytes();
++                let valid = (4..=12).contains(&pin.len()) && pin.iter().all(u8::is_ascii_digit);
++                let mut unlocked = false;
++                if !valid {
++                    v.error = Some(tr("Enter 4 to 12 digits").into());
++                } else if v.data.pin.is_empty() {
++                    match os::protect_pin(&pin) {
++                        Ok(data) => unlocked = self.game_change(clock, false, |g| g.pin = data),
++                        Err(_) => self.st.games.error = Some(tr("Windows could not protect the PIN").into()),
++                    }
++                } else {
++                    match os::verify_pin(&pin, &v.data.pin) {
++                        Ok(true) => unlocked = true,
++                        Ok(false) => v.error = Some(tr("Incorrect PIN").into()),
++                        Err(_) => v.error = Some(tr("Windows could not read the PIN").into()),
++                    }
++                }
++                for digit in &mut pin {
++                    unsafe { std::ptr::write_volatile(digit, 0) };
++                }
++                if unlocked {
++                    self.set_field(None);
++                    self.st.games.asked_pin = false;
++                    self.st.games.unlocked = true;
++                    for mode in [Mode::Study, Mode::Holidays] {
++                        self.st.drafts.insert(Field::GameLimit(mode), TextBox::new(&self.st.games.data.minutes[mode.index()].to_string()));
++                    }
++                    self.st.games.autostart = crate::install::current_autostart();
++                }
++            }
++            Field::GameLimit(mode) if v.unlocked => {
++                let Ok(minutes) = self.st.draft(field).trim().parse::<u16>() else {
++                    self.st.games.error = Some(tr("Enter a limit from 0 to 1440 minutes").into());
++                    return;
++                };
++                if minutes > 1440 {
++                    self.st.games.error = Some(tr("Enter a limit from 0 to 1440 minutes").into());
++                    return;
++                }
++                if self.game_change(clock, false, |g| g.change_budget(clock, |g| g.minutes[mode.index()] = minutes)) {
++                    self.set_field(None);
++                }
++                self.game_left = self.st.games.data.left(clock.utc);
++                self.game_refresh(false);
++            }
++            _ => {}
++        }
++    }
++
++    pub fn game_path(&mut self, request: u64, folder: bool, path: Option<String>) {
++        if self.st.games.picker != Some(request) {
++            return;
++        }
++        self.st.games.picker = None;
++        if self.panel() != Some(&What::GameSessions) || !self.st.games.unlocked {
++            return;
++        }
++        self.dirty |= topic::GAMES;
++        if let Some(path) = path {
++            if folder {
++                self.st.games.folder = Some(path);
++            } else {
++                self.add_game_rule(&path, false);
++            }
++        }
++    }
++
++    fn add_game_rule(&mut self, path: &str, folder: bool) {
++        let Some(rule) = os::rule(path, folder) else {
++            self.st.games.error = Some(tr("Choose a game .exe or a folder inside a drive. Windows and Program Files roots are protected.").into());
++            return;
++        };
++        self.game_change(os::clock(), false, |g| {
++            if !g.rules.iter().any(|r| r.folder == rule.folder && os::same_path(&r.path, &rule.path)) {
++                g.rules.push(rule);
++            }
++        });
++    }
++
++    pub fn game_event(&mut self, event: os::Event) {
++        let current = |revision| self.games_watch.as_ref().is_some_and(|w| w.current(revision));
++        match event {
++            os::Event::Blocked(revision) if current(revision) => {
++                let now = Instant::now();
++                if self.panel() != Some(&What::GameSessions) && self.game_opened.is_none_or(|old| now.duration_since(old) >= Duration::from_secs(30)) {
++                    self.game_opened = Some(now);
++                    self.open(What::GameSessions, None, None);
++                }
++            }
++            os::Event::LeftOpen(revision, path) if current(revision) => {
++                self.st.games.error = Some(tr("Windows could not close {}").replace("{}", &path));
++                self.dirty |= topic::GAMES;
++                self.game_notice(tr("Game sessions"), &tr("Windows could not close {}").replace("{}", &util::file_stem(&path)));
++            }
++            os::Event::Unavailable => {
++                self.st.games.unavailable = true;
++                self.dirty |= topic::GAMES;
++            }
++            _ => {}
++        }
++    }
++}
+diff --git a/crates/shell/src/input.rs b/crates/shell/src/input.rs
+index 49d2a24..2f36521 100644
+--- a/crates/shell/src/input.rs
++++ b/crates/shell/src/input.rs
+@@ -656,7 +656,7 @@ impl App {
+         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
+         let sh = self.gfx.shared.clone();
+         let Some(t) = self.st.drafts.get_mut(&f) else { return };
+-        let shown = if f == Field::WifiPassword { "•".repeat(t.len()) } else { t.text.clone() };
++        let shown = if f.secret() { "•".repeat(t.len()) } else { t.text.clone() };
+         t.place(sh.char_at(&shown, size, 400, x - left), select);
+         self.dirty |= topic::EDIT;
+     }
+@@ -676,7 +676,7 @@ impl App {
+             VK_C | VK_X | VK_INSERT if ctrl => {
+                 let s = t.selected();
+                 // A password is never copied out.
+-                if !s.is_empty() && f != Field::WifiPassword {
++                if !s.is_empty() && !f.secret() {
+                     clipboard::write(host, &clipboard::Clip::Text(s));
+                     if k == VK_X {
+                         t.insert("");
+diff --git a/crates/shell/src/install.rs b/crates/shell/src/install.rs
+index f4c5123..2dbaf88 100644
+--- a/crates/shell/src/install.rs
++++ b/crates/shell/src/install.rs
+@@ -35,6 +35,11 @@ pub fn autostart() -> bool {
+     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
+     !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
+ }
++pub fn current_autostart() -> bool {
++    autostart() && util::reg_text(HKEY_CURRENT_USER, RUN, APP)
++        .is_some_and(|command| smooth_platform::game_sessions::same_path(command.trim().trim_matches('"'), &exe().to_string_lossy()))
++}
++
+ pub fn set_autostart(on: bool) -> Done {
+     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+     if on {
+diff --git a/crates/shell/src/jobs.rs b/crates/shell/src/jobs.rs
+index 0f0ee09..c311962 100644
+--- a/crates/shell/src/jobs.rs
++++ b/crates/shell/src/jobs.rs
+@@ -22,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+ 
+ /// Everything that arrives from other threads.
+ pub enum Msg {
++    GameProcess(os::game_sessions::Event),
++    GamePath(u64, bool, Option<String>),
+     Key(os::keys::Key),
+     Track(Option<os::media::Track>),
+     Players(Vec<os::media::Player>),
+diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
+index 6f6d478..a9773e6 100644
+--- a/crates/shell/src/main.rs
++++ b/crates/shell/src/main.rs
+@@ -3,6 +3,7 @@ mod acts;
+ mod app;
+ mod clips;
+ mod drop;
++mod game_sessions;
+ mod guard;
+ mod icons;
+ mod input;
+diff --git a/crates/shell/src/overlay.rs b/crates/shell/src/overlay.rs
+index 9302f3d..34efb86 100644
+--- a/crates/shell/src/overlay.rs
++++ b/crates/shell/src/overlay.rs
+@@ -56,7 +56,7 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
+ /// The island that normally expands, even when the panel is set to float.
+ pub fn panel_owner(w: &What) -> Option<Island> {
+     match w {
+-        What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
++        What::Home | What::GameSessions | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
+         What::Quick(_) => Some(Island::Status),
+         _ => None,
+     }
+diff --git a/crates/shell/src/pick.rs b/crates/shell/src/pick.rs
+index 9c1324e..ea22e6e 100644
+--- a/crates/shell/src/pick.rs
++++ b/crates/shell/src/pick.rs
+@@ -14,13 +14,25 @@ use windows::Win32::UI::WindowsAndMessaging::*;
+ 
+ /// Blocks, so call it on its own thread.
+ pub fn file() -> Option<String> {
++    dialog(None, false, tr("Picture"), w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp"))
++}
++
++pub fn game(owner: Option<isize>, folder: bool) -> Option<String> {
++    dialog(owner.map(smooth_platform::util::hwnd), folder, tr("Game executable"), w!("*.exe"))
++}
++
++fn dialog(owner: Option<HWND>, folder: bool, label: &str, filter: PCWSTR) -> Option<String> {
+     unsafe {
+         CoUninitialize();
+         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+-        let name = HSTRING::from(tr("Picture"));
+-        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp") }]).ok()?;
+-        d.Show(None).ok()?;
++        let flags = d.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
++        d.SetOptions(if folder { flags | FOS_PICKFOLDERS } else { flags | FOS_FILEMUSTEXIST }).ok()?;
++        if !folder {
++            let name = HSTRING::from(label);
++            d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: filter }]).ok()?;
++        }
++        d.Show(owner).ok()?;
+         d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(smooth_platform::util::take)
+     }
+ }
+diff --git a/crates/shell/src/render.rs b/crates/shell/src/render.rs
+index 223ee1c..439c426 100644
+--- a/crates/shell/src/render.rs
++++ b/crates/shell/src/render.rs
+@@ -84,6 +84,22 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
+     Some(vec![match name {
+         "bar" => return Some(vec![]),
+         "home" => What::Home,
++        "game-sessions" | "game-sessions-active" | "game-sessions-parent" => {
++            use smooth_core::game_sessions::{Mode, Rule};
++            st.games.data.pin = vec![1];
++            st.games.data.rules = vec![Rule { path: r"D:\Games\Sample\Game.exe".into(), folder: false }];
++            if name == "game-sessions-active" {
++                st.games.data.start(smooth_platform::game_sessions::clock());
++            }
++            if name == "game-sessions-parent" {
++                st.games.unlocked = true;
++                st.games.autostart = true;
++                for mode in [Mode::Study, Mode::Holidays] {
++                    st.drafts.insert(Field::GameLimit(mode), TextBox::new(&st.games.data.minutes[mode.index()].to_string()));
++                }
++            }
++            What::GameSessions
++        }
+         "month" => {
+             st.month = true;
+             st.tab = Tab::Todo;
+diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
+index 0c600e0..f3550a2 100644
+--- a/crates/shell/src/state.rs
++++ b/crates/shell/src/state.rs
+@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
+ pub enum What {
+     Island(Island),
+     Home,
++    GameSessions,
+     Start,
+     Code,
+     /// What was copied, to choose from.
+@@ -104,6 +105,8 @@ pub enum Field {
+     Agenda,
+     Timer,
+     WifiPassword,
++    GamePin,
++    GameLimit(smooth_core::game_sessions::Mode),
+     Town,
+     Github,
+     Calendar,
+@@ -116,6 +119,12 @@ pub enum Field {
+     Clips,
+ }
+ 
++impl Field {
++    pub fn secret(self) -> bool {
++        matches!(self, Self::WifiPassword | Self::GamePin)
++    }
++}
++
+ #[derive(Clone, Debug, PartialEq)]
+ pub enum Slide {
+     Volume,
+@@ -167,6 +176,7 @@ pub enum Act {
+     Focus,
+     TimerPause,
+     TimerStop,
++    GameSession(crate::game_sessions::Action),
+     Tab(Tab),
+     /// Copy it and put it where the user was writing.
+     Paste(u64),
+@@ -264,6 +274,7 @@ pub struct Toast {
+ }
+ #[derive(Clone, Debug, PartialEq)]
+ pub enum To {
++    GameSessions,
+     /// Whoever sent it.
+     Sender,
+     /// A thread of T3 Code.
+@@ -320,6 +331,7 @@ pub struct Shot {
+ /// What the pill is showing while closed; the first that applies.
+ #[derive(Clone, Debug, PartialEq)]
+ pub enum Pill {
++    GameSessions,
+     /// Agents that wait or work, when there is nothing else to tell.
+     Agents,
+     Volume,
+@@ -421,6 +433,7 @@ pub struct State {
+     pub main: isize,
+     pub claude_ready: bool,
+     pub autostart: bool,
++    pub games: crate::game_sessions::View,
+ }
+ 
+ impl State {
+@@ -501,6 +514,7 @@ impl State {
+             main: 0,
+             claude_ready: false,
+             autostart: false,
++            games: Default::default(),
+         }
+     }
+     pub fn today(&self) -> Date {
+@@ -591,6 +605,8 @@ impl State {
+             Pill::Toast
+         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
+             Pill::Code
++        } else if self.games.data.active.is_some() {
++            Pill::GameSessions
+         } else if self.timer.is_some() {
+             Pill::Timer
+         } else if self.track.as_ref().is_some_and(|t| t.playing) {
+diff --git a/crates/shell/src/ui.rs b/crates/shell/src/ui.rs
+index 5efa76c..b3f4aff 100644
+--- a/crates/shell/src/ui.rs
++++ b/crates/shell/src/ui.rs
+@@ -321,7 +321,7 @@ impl<'a, 'p> Ui<'a, 'p> {
+         let empty = Default::default();
+         let t = self.st.drafts.get(&f).unwrap_or(&empty);
+         let on = self.st.field == Some(f);
+-        let secret = f == Field::WifiPassword;
++        let secret = f.secret();
+         let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
+         let shown = mask(t.text.clone());
+         if shown.is_empty() {
+diff --git a/crates/shell/src/uia.rs b/crates/shell/src/uia.rs
+index 052ff8f..82b9924 100644
+--- a/crates/shell/src/uia.rs
++++ b/crates/shell/src/uia.rs
+@@ -129,8 +129,8 @@ pub fn publish(a: &App) {
+                     role: Some(spot.role),
+                     r: px(r.offset(f.rect.x, f.rect.y)),
+                     value: spot.value,
+-                    text: field.map(|x| if x == Field::WifiPassword { String::new() } else { a.st.draft(x).to_string() }),
+-                    secret: field == Some(Field::WifiPassword),
++                    text: field.map(|x| if x.secret() { String::new() } else { a.st.draft(x).to_string() }),
++                    secret: field.is_some_and(Field::secret),
+                     hidden,
+                 });
+             }
+diff --git a/crates/shell/src/views/bar.rs b/crates/shell/src/views/bar.rs
+index 76f4d0b..b7a2f90 100644
+--- a/crates/shell/src/views/bar.rs
++++ b/crates/shell/src/views/bar.rs
+@@ -115,6 +115,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
+                         To::Sender => Act::NoteOpen(t.note.id),
+                         To::Thread(id) => Act::Agent(id.clone()),
+                         To::Update => Act::Open(What::Update),
++                        To::GameSessions => super::game_sessions::open(),
+                     },
+                 )
+             }
+@@ -122,6 +123,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
+                 [a] => (format!("{}: {}", a.title, doing(a.phase)), Act::Agent(a.id.clone())),
+                 _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::App(a.id.clone()))),
+             },
++            Pill::GameSessions => (tr("Game sessions").into(), Act::Toggle(What::GameSessions)),
+             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
+             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode),
+             Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(What::Home)),
+@@ -622,6 +624,16 @@ fn pill(f: &mut Flow, st: &State) {
+             f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
+             f.gap(16.0);
+         }
++        Pill::GameSessions => {
++            let left = st.games.data.left(smooth_platform::util::now()).unwrap_or_default();
++            f.gap(12.0);
++            f.add(28.0, |ui, r| ui.p.icon(g::PLAY, r, 15.0, c.accent));
++            f.gap(8.0);
++            f.sized(&countdown(left), &countdown(left.max(3599)), 15.0, 600, c.text);
++            f.gap(10.0);
++            f.text(tr("Game sessions"), 12.5, 400, c.dim);
++            f.gap(18.0);
++        }
+         Pill::Timer => {
+             let Some(t) = &st.timer else { return };
+             let left = t.left().as_secs_f32();
+diff --git a/crates/shell/src/views/game_sessions.rs b/crates/shell/src/views/game_sessions.rs
+new file mode 100644
+index 0000000..61f1cc2
+--- /dev/null
++++ b/crates/shell/src/views/game_sessions.rs
+@@ -0,0 +1,188 @@
++use crate::game_sessions::Action;
++use crate::state::{Act, Field, What};
++use crate::ui::{g, Ctx, Kind, Ui};
++use smooth_core::date::countdown;
++use smooth_core::game_sessions::Mode;
++use smooth_core::i18n::tr;
++
++const W: f32 = 456.0;
++const ROW: f32 = 34.0;
++const PADDING: f32 = 16.0;
++
++pub fn mode_name(mode: Mode) -> &'static str {
++    match mode {
++        Mode::Study => tr("Study"),
++        Mode::Holidays => tr("Holidays"),
++    }
++}
++
++fn action(a: Action) -> Act {
++    Act::GameSession(a)
++}
++
++pub fn size(st: &crate::state::State, ctx: Ctx) -> (f32, f32) {
++    let v = &st.games;
++    let height = if v.confirm_end {
++        205.0
++    } else if v.unlocked {
++        375.0 + ROW * v.data.rules.len().clamp(1, 4) as f32 + if v.folder.is_some() { 76.0 } else { 0.0 }
++    } else if v.asked_pin {
++        234.0
++    } else {
++        194.0
++    };
++    (W.min(ctx.w - 24.0), height.min(ctx.h - 24.0))
++}
++
++pub fn draw(ui: &mut Ui) {
++    let st = ui.st;
++    let v = &st.games;
++    let c = ui.c;
++    let mut a = ui.p.area().inset(PADDING, PADDING);
++    let mut header = a.cut_top(30.0);
++    ui.icon_button(header.cut_right(30.0), g::CLOSE, tr("Close"), Act::Close);
++    if !v.unlocked && !v.asked_pin && !v.storage_failed {
++        header.cut_right(5.0);
++        ui.icon_button(header.cut_right(30.0), g::LOCK, tr("Parent settings"), action(Action::Lock));
++    }
++    ui.text(tr("Game sessions"), header, 17.0, 600, c.text);
++    a.cut_top(8.0);
++
++    let utc = smooth_platform::util::now();
++    let left = v.data.left(utc);
++    let mut status = a.cut_top(32.0);
++    let time = countdown(left.unwrap_or_else(|| v.data.remaining(utc)));
++    ui.right(&time, status.cut_right(104.0), 24.0, 600, c.accent);
++    ui.text(mode_name(v.data.mode), status, 15.0, 600, c.text);
++    let summary = if left.is_some() { tr("Session in progress") } else { tr("Time left today") };
++    ui.text(summary, a.cut_top(19.0), 12.5, 400, c.dim);
++    a.cut_top(7.0);
++
++    if v.confirm_end && left.is_some() {
++        ui.text(tr("Ending the session will close the selected games."), a.cut_top(29.0), 13.0, 400, c.warn);
++        let mut row = a.cut_top(34.0);
++        ui.button(row.cut_right(177.0), None, tr("End and close games"), Kind::Primary, action(Action::End));
++        row.cut_right(8.0);
++        ui.button(row.cut_right(104.0), None, tr("Cancel"), Kind::Normal, action(Action::CancelEnd));
++        return;
++    }
++
++    let mut row = a.cut_top(34.0);
++    if left.is_some() {
++        ui.button(row.cut_left(184.0), Some(g::STOP), tr("End session"), Kind::Normal, action(Action::AskEnd));
++    } else if v.ready() && v.data.remaining(utc) > 0 {
++        ui.button(row.cut_left(176.0), Some(g::PLAY), tr("Start session"), Kind::Primary, action(Action::Start));
++    } else {
++        let disabled = row.cut_left(176.0);
++        ui.p.fill(disabled, 11.0, c.well);
++        ui.center(tr("Start session"), disabled, 13.0, 600, c.faint);
++    }
++    if v.unlocked {
++        ui.button(row.cut_right(102.0), None, tr("Done"), Kind::Normal, action(Action::Done));
++    }
++    a.cut_top(6.0);
++
++    if v.asked_pin {
++        let mut pin = a.cut_top(34.0);
++        let button = pin.cut_right(130.0);
++        pin.cut_right(8.0);
++        let new = v.data.pin.is_empty();
++        ui.field(pin, Field::GamePin, tr(if new { "Create a PIN" } else { "Enter PIN" }), Some(g::KEY), 13.0);
++        ui.button(button, None, tr(if new { "Save PIN" } else { "Unlock" }), Kind::Primary, Act::Submit(Field::GamePin));
++        a.cut_top(5.0);
++    }
++
++    let status = if v.storage_failed {
++        Some(tr("Could not read game sessions"))
++    } else if v.unavailable {
++        Some(tr("Windows process monitoring is unavailable"))
++    } else if let Some(error) = &v.error {
++        Some(error.as_str())
++    } else if !v.unlocked && !v.asked_pin && !v.ready() {
++        Some(tr("Set a PIN and add a game in Parent settings"))
++    } else {
++        None
++    };
++    if let Some(message) = status {
++        let area = a.cut_top(21.0);
++        ui.text(message, area, 12.5, 400, c.warn);
++        ui.spot(area, message, 0.0, Act::None).tip = Some(message.into());
++    }
++    if !v.unlocked {
++        return;
++    }
++
++    let mut settings = a.cut_top(33.0);
++    let mut autostart = settings.cut_right(184.0);
++    let autostart_label = tr("Start with Windows");
++    ui.toggle(autostart, 7.0, 9.0, v.autostart, autostart_label, action(Action::Autostart(!v.autostart)));
++    autostart.cut_right(54.0);
++    ui.text(autostart_label, autostart, 12.0, 500, c.text);
++    settings.cut_right(8.0);
++    ui.segments(settings, &[
++        (mode_name(Mode::Study).into(), v.data.mode == Mode::Study, action(Action::Mode(Mode::Study))),
++        (mode_name(Mode::Holidays).into(), v.data.mode == Mode::Holidays, action(Action::Mode(Mode::Holidays))),
++    ]);
++    a.cut_top(5.0);
++    for mode in [Mode::Study, Mode::Holidays] {
++        let mut row = a.cut_top(34.0);
++        let save = row.cut_right(96.0);
++        row.cut_right(6.0);
++        let field = row.cut_right(82.0);
++        row.cut_right(8.0);
++        let label = tr("Daily limit (min) for {}").replace("{}", mode_name(mode));
++        ui.text(&label, row, 12.5, 500, c.text);
++        ui.field(field, Field::GameLimit(mode), tr("Minutes"), None, 13.0);
++        ui.button(save, None, tr("Save"), Kind::Normal, Act::Submit(Field::GameLimit(mode)));
++        a.cut_top(4.0);
++    }
++    let mut bonus = a.cut_top(32.0);
++    for (minutes, seconds) in [(30, 1800), (15, 900)] {
++        let label = format!("+{}", tr("{} min").replace("{}", &minutes.to_string()));
++        ui.button(bonus.cut_right(93.0), None, &label, Kind::Normal, action(Action::Bonus(seconds)));
++        bonus.cut_right(6.0);
++    }
++    ui.text(tr("Extra time today"), bonus, 12.5, 500, c.text);
++    a.cut_top(5.0);
++
++    if let Some(path) = &v.folder {
++        ui.text(path, a.cut_top(18.0), 12.0, 500, c.dim);
++        ui.text(tr("This rule covers every program in the folder and subfolders."), a.cut_top(22.0), 12.0, 500, c.warn);
++        let mut buttons = a.cut_top(33.0);
++        ui.button(buttons.cut_right(166.0), Some(g::FOLDER), tr("Add this folder"), Kind::Primary, action(Action::AddFolder));
++        buttons.cut_right(6.0);
++        ui.button(buttons.cut_right(100.0), None, tr("Cancel"), Kind::Normal, action(Action::CancelFolder));
++    } else {
++        let mut buttons = a.cut_top(33.0);
++        if v.picker.is_none() {
++            ui.button(buttons.cut_right(142.0), Some(g::FOLDER), tr("Add folder"), Kind::Normal, action(Action::Choose(true)));
++            buttons.cut_right(6.0);
++            ui.button(buttons.cut_right(128.0), Some(g::ADD), tr("Add .exe"), Kind::Normal, action(Action::Choose(false)));
++        }
++        ui.text(tr("Game rules"), buttons, 13.0, 600, c.text);
++    }
++    a.cut_top(6.0);
++    if v.data.rules.is_empty() {
++        ui.text(tr("Add a game to enable blocking"), a.cut_top(24.0), 12.5, 400, c.dim);
++    } else if a.h > 0.0 {
++        ui.out.body = Some((a, ROW * v.data.rules.len() as f32));
++    }
++}
++
++pub fn body(ui: &mut Ui) {
++    let mut area = ui.p.area();
++    for (i, rule) in ui.st.games.data.rules.iter().enumerate() {
++        let mut row = area.cut_top(ROW);
++        let button = row.cut_right(32.0).center(28.0, 28.0);
++        ui.icon_button(button, g::CLOSE, tr("Remove rule"), action(Action::Remove(i)));
++        row.cut_right(8.0);
++        let icon = if rule.folder { g::FOLDER } else { g::WINDOW };
++        ui.p.icon(icon, row.cut_left(22.0), 13.0, ui.c.dim);
++        ui.text(&rule.path, row, 12.0, 400, ui.c.text);
++        ui.spot(row, &rule.path, 0.0, Act::None).tip = Some(rule.path.clone());
++    }
++}
++
++pub fn open() -> Act {
++    Act::Open(What::GameSessions)
++}
+diff --git a/crates/shell/src/views/home.rs b/crates/shell/src/views/home.rs
+index c8b07ea..d310f83 100644
+--- a/crates/shell/src/views/home.rs
++++ b/crates/shell/src/views/home.rs
+@@ -40,7 +40,7 @@ fn agenda_height(st: &State) -> f32 {
+ 
+ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
+     let h = &st.cfg.home;
+-    let mut y = PAD + 50.0 + 12.0;
++    let mut y = PAD + 50.0 + 12.0 + 44.0;
+     if h.media && st.track.is_some() {
+         y += 116.0 + 10.0;
+     }
+@@ -78,6 +78,11 @@ pub fn draw(ui: &mut Ui) {
+     ui.text(&greeting(st), rect(head.x, head.y + 2.0, head.w, 26.0), 19.0, 600, c.text);
+     ui.text(&capital(&long_date(st.today())), rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
+ 
++    let mut games = a.cut_top(34.0);
++    let width = games.w.min(214.0);
++    ui.button(games.cut_left(width), Some(g::PLAY), tr("Game sessions"), Kind::Normal, super::game_sessions::open());
++    a.cut_top(10.0);
++
+     if h.media && st.track.is_some() {
+         media(ui, a.cut_top(116.0));
+         a.cut_top(10.0);
+diff --git a/crates/shell/src/views/mod.rs b/crates/shell/src/views/mod.rs
+index d045881..3418dd5 100644
+--- a/crates/shell/src/views/mod.rs
++++ b/crates/shell/src/views/mod.rs
+@@ -1,6 +1,7 @@
+ //! What each piece of glass shows. Views only read the state; clicking returns an `Act`.
+ pub mod bar;
+ pub mod clips;
++pub mod game_sessions;
+ pub mod home;
+ pub mod menu;
+ pub mod quick;
+@@ -42,6 +43,7 @@ pub mod topic {
+     pub const VIEW: u32 = 1 << 22;
+     pub const UPDATE: u32 = 1 << 23;
+     pub const PLAYERS: u32 = 1 << 24;
++    pub const GAMES: u32 = 1 << 25;
+     pub const ALL: u32 = u32::MAX;
+ }
+ 
+@@ -50,6 +52,7 @@ pub fn title(st: &State, w: &What) -> String {
+     use smooth_core::i18n::tr;
+     match w {
+         What::Home => tr("Home").into(),
++        What::GameSessions => tr("Game sessions").into(),
+         What::Start => tr("Start").into(),
+         What::Code => tr("Login code").into(),
+         What::Clips => tr("Clipboard").into(),
+@@ -73,7 +76,7 @@ pub fn topics(w: &What) -> u32 {
+     use smooth_core::config::Island as I;
+     use topic::*;
+     match w {
+-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
++        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | GAMES,
+         What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
+         What::Island(I::Tray) => TRAY | ICONS,
+         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
+@@ -84,6 +87,7 @@ pub fn topics(w: &What) -> u32 {
+         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
+         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
+         What::Widget(_) => VIEW,
++        What::GameSessions => GAMES | VIEW | EDIT,
+         What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
+         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
+         What::Code => PILL | VIEW,
+@@ -158,6 +162,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
+     match w {
+         What::Island(i) => bar::size(st, sh, ctx, *i),
+         What::Home => home::size(st, ctx),
++        What::GameSessions => game_sessions::size(st, ctx),
+         What::Start => start::size(st, ctx),
+         What::Code => bar::CODE_SIZE,
+         What::Clips => clips::size(ctx),
+@@ -199,6 +204,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
+     match w {
+         What::Island(i) => bar::draw(ui, *i),
+         What::Home => home::draw(ui),
++        What::GameSessions => game_sessions::draw(ui),
+         What::Start => start::draw(ui),
+         What::Code => bar::code(ui),
+         What::Clips => clips::draw(ui),
+@@ -225,6 +231,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
+ pub fn body(ui: &mut Ui, w: &What) {
+     match w {
+         What::Home => home::body(ui),
++        What::GameSessions => game_sessions::body(ui),
+         What::Start => start::body(ui),
+         What::Clips => clips::body(ui),
+         What::Quick(q) => quick::body(ui, *q),

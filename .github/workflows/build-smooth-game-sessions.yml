@@ -1,0 +1,71 @@
+name: Build Smooth game sessions V1
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [smooth-game-sessions-v1]
+    paths:
+      - smooth-v0.5.0-ru.patch
+      - smooth-game-sessions-v1.patch
+      - .github/workflows/build-smooth-game-sessions.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smooth-game-sessions-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: fursonek/smooth
+          ref: 42bcc18a8b64c7e0c5b82c5d0191aff53a04daea
+          path: upstream
+          persist-credentials: false
+
+      - name: Apply Russian localization and Game Sessions V1
+        shell: bash
+        working-directory: upstream
+        run: |
+          sed 's/\r$//' ../smooth-v0.5.0-ru.patch | git apply -
+          sed 's/\r$//' ../smooth-game-sessions-v1.patch | git apply -
+
+      - name: Run Rust tests on Windows x64
+        working-directory: upstream
+        run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
+
+      - name: Build Windows x64
+        working-directory: upstream
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p smooth-shell
+
+      - name: Verify the executable version
+        shell: bash
+        run: test "$(upstream/target/x86_64-pc-windows-msvc/release/smooth.exe --version | tr -d '\r')" = 'Smooth 0.5.0'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: smooth-0.5.0-ru-game-sessions-v1-windows-x64
+          path: upstream/target/x86_64-pc-windows-msvc/release/smooth.exe
+          if-no-files-found: error
+
+      - name: Render the Russian game session panel
+        working-directory: upstream
+        run: |
+          foreach ($view in 'game-sessions', 'game-sessions-active', 'game-sessions-parent') {
+            target\x86_64-pc-windows-msvc\release\smooth.exe --render $view "$view.png" ru
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: smooth-game-sessions-v1-previews
+          path: upstream/game-sessions*.png
+          if-no-files-found: error
