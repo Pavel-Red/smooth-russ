@@ -211,10 +211,10 @@ index 36ee30a..e3be6b7 100644
 +
 +pub mod game_sessions;
 diff --git a/crates/core/src/pl.txt b/crates/core/src/pl.txt
-index 1652b73..f65123f 100644
+index 1652b73..c6cd6ac 100644
 --- a/crates/core/src/pl.txt
 +++ b/crates/core/src/pl.txt
-@@ -516,3 +516,43 @@ MB = MB
+@@ -516,3 +516,44 @@ MB = MB
  KB = KB
  {}/s = {}/s
  {} km/h = {} km/h
@@ -258,11 +258,12 @@ index 1652b73..f65123f 100644
 +Could not read game sessions = Nie udało się odczytać sesji gier
 +Windows process monitoring is unavailable = Monitorowanie procesów Windows jest niedostępne
 +Could not change Smooth autostart = Nie udało się zmienić autostartu Smooth
++Start Smooth at sign-in = Uruchamiaj Smooth
 diff --git a/crates/core/src/ru.txt b/crates/core/src/ru.txt
-index 637ad4e..3b96c1c 100644
+index 637ad4e..dbea47a 100644
 --- a/crates/core/src/ru.txt
 +++ b/crates/core/src/ru.txt
-@@ -516,3 +516,43 @@ Show on the bar = Показывать на панели
+@@ -516,3 +516,44 @@ Show on the bar = Показывать на панели
  Tray icons = Значки области уведомлений
  Volume mixer = Микшер громкости
  active = загрузки
@@ -306,6 +307,7 @@ index 637ad4e..3b96c1c 100644
 +Could not read game sessions = Не удалось прочитать игровые сессии
 +Windows process monitoring is unavailable = Проверка процессов Windows недоступна
 +Could not change Smooth autostart = Не удалось изменить автозапуск Smooth
++Start Smooth at sign-in = Автозапуск Smooth
 diff --git a/crates/platform/src/game_sessions.rs b/crates/platform/src/game_sessions.rs
 new file mode 100644
 index 0000000..20b56e4
@@ -1689,7 +1691,7 @@ index 76f4d0b..b7a2f90 100644
              let left = t.left().as_secs_f32();
 diff --git a/crates/shell/src/views/game_sessions.rs b/crates/shell/src/views/game_sessions.rs
 new file mode 100644
-index 0000000..61f1cc2
+index 0000000..a316f24
 --- /dev/null
 +++ b/crates/shell/src/views/game_sessions.rs
 @@ -0,0 +1,188 @@
@@ -1809,7 +1811,7 @@ index 0000000..61f1cc2
 +
 +    let mut settings = a.cut_top(33.0);
 +    let mut autostart = settings.cut_right(184.0);
-+    let autostart_label = tr("Start with Windows");
++    let autostart_label = tr("Start Smooth at sign-in");
 +    ui.toggle(autostart, 7.0, 9.0, v.autostart, autostart_label, action(Action::Autostart(!v.autostart)));
 +    autostart.cut_right(54.0);
 +    ui.text(autostart_label, autostart, 12.0, 500, c.text);
