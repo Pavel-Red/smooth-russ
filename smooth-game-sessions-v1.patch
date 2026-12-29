@@ -308,10 +308,10 @@ index 637ad4e..3b96c1c 100644
 +Could not change Smooth autostart = Не удалось изменить автозапуск Smooth
 diff --git a/crates/platform/src/game_sessions.rs b/crates/platform/src/game_sessions.rs
 new file mode 100644
-index 0000000..fdc4d2e
+index 0000000..20b56e4
 --- /dev/null
 +++ b/crates/platform/src/game_sessions.rs
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,558 @@
 +//! Windows process enforcement and local services for game sessions.
 +use crate::{util, wins};
 +use smooth_core::date::Date;
@@ -381,6 +381,9 @@ index 0000000..fdc4d2e
 +    let mut out = CRYPT_INTEGER_BLOB::default();
 +    unsafe {
 +        CryptUnprotectData(&source, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
++        if out.pbData.is_null() {
++            return Ok(false);
++        }
 +        let bytes = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
 +        let same = bytes.len() == pin.len() && bytes.iter().zip(pin).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0;
 +        for byte in bytes {
@@ -416,6 +419,7 @@ index 0000000..fdc4d2e
 +struct Paths {
 +    windows: Vec<u16>,
 +    program_files: Vec<Vec<u16>>,
++    smooth: Vec<u16>,
 +}
 +
 +impl Paths {
@@ -433,11 +437,12 @@ index 0000000..fdc4d2e
 +            .map(|p| canonical(&p).unwrap_or(p))
 +            .map(|p| normalized(&p))
 +            .collect();
-+        Some(Self { windows: normalized(&windows), program_files })
++        let smooth = util::process_path(std::process::id()).map_or_else(Vec::new, |path| image_path(&path));
++        Some(Self { windows: normalized(&windows), program_files, smooth })
 +    }
 +
 +    fn protected(&self, path: &[u16]) -> bool {
-+        equal(&self.windows, path) || within(&self.windows, path)
++        equal(&self.windows, path) || within(&self.windows, path) || (!self.smooth.is_empty() && equal(&self.smooth, path))
 +    }
 +
 +    fn permits(&self, rule: &Rule) -> bool {
@@ -452,6 +457,17 @@ index 0000000..fdc4d2e
 +                path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
 +            }
 +    }
++}
++
++fn image_path(path: &str) -> Vec<u16> {
++    // A caller can launch an executable through a DOS short name. The picker
++    // saves a resolved path, so expand these uncommon aliases before matching.
++    if path.contains('~') {
++        if let Some(resolved) = canonical(path) {
++            return normalized(&resolved);
++        }
++    }
++    normalized(path)
 +}
 +
 +fn canonical(path: &str) -> Option<String> {
@@ -533,7 +549,7 @@ index 0000000..fdc4d2e
 +#[derive(Clone, Copy)]
 +enum Pending {
 +    Grace(Instant),
-+    Verify,
++    Verify(Instant),
 +    Reported,
 +}
 +
@@ -640,7 +656,7 @@ index 0000000..fdc4d2e
 +        let Ok(query) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { continue };
 +        let query = Handle(query);
 +        let Some(path) = image(&query, &mut buf) else { continue };
-+        let normalized_path = normalized(&path);
++        let normalized_path = image_path(&path);
 +        if paths.protected(&normalized_path) || !rules.iter().any(|r| r.matches(&normalized_path)) || !eligible(&query) {
 +            continue;
 +        }
@@ -662,13 +678,13 @@ index 0000000..fdc4d2e
 +                let force = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid) }.ok().map(Handle);
 +                if let Some(force) = force.filter(|h| identity(pid, h) == Some(id) && eligible(h)) {
 +                    if unsafe { TerminateProcess(force.0, 1) }.is_ok() {
-+                        pending.insert(id, Pending::Verify);
++                        pending.insert(id, Pending::Verify(Instant::now() + POLL));
 +                        continue;
 +                    }
 +                }
 +                report(query.0, revision, path, pending, id, post);
 +            }
-+            Some(Pending::Verify) => report(query.0, revision, path, pending, id, post),
++            Some(Pending::Verify(at)) if at <= Instant::now() => report(query.0, revision, path, pending, id, post),
 +            _ => {}
 +        }
 +    }
@@ -710,11 +726,16 @@ index 0000000..fdc4d2e
 +
 +    #[test]
 +    fn unsafe_roots_and_windows_executables_are_rejected() {
-+        let paths = Paths { windows: normalized(r"C:\Windows"), program_files: vec![normalized(r"C:\Program Files")] };
++        let paths = Paths {
++            windows: normalized(r"C:\Windows"),
++            program_files: vec![normalized(r"C:\Program Files")],
++            smooth: normalized(r"C:\Program Files\Smooth\smooth.exe"),
++        };
 +        assert!(!paths.permits(&Rule { path: r"D:\".into(), folder: true }));
 +        assert!(!paths.permits(&Rule { path: r"c:\windows\explorer.exe".into(), folder: false }));
 +        assert!(!paths.permits(&Rule { path: r"C:\Program Files".into(), folder: true }));
 +        assert!(paths.permits(&Rule { path: r"C:\Program Files\Game".into(), folder: true }));
++        assert!(!paths.permits(&Rule { path: r"C:\Program Files\Smooth\smooth.exe".into(), folder: false }));
 +    }
 +
 +    #[test]
@@ -804,19 +825,35 @@ index 0000000..fdc4d2e
 +        let rule = rule(blocked.to_str().unwrap(), true).unwrap();
 +        let mut sibling = start(&allowed, "sibling", false);
 +        let mut graceful = start(&blocked, "graceful", true);
++        let pid = graceful.0.id();
++        let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.unwrap());
++        let path = image(&process, &mut vec![0; 32768]).unwrap();
++        let paths = Paths::new().unwrap();
++        assert_eq!(session(pid), session(std::process::id()));
++        assert!(paths.permits(&rule), "Rule rejected: {rule:?}");
++        assert!(!paths.protected(&image_path(&path)), "Probe path is protected: {path}");
++        assert!(within(&normalized(&rule.path), &image_path(&path)), "Probe path {path} does not match {rule:?}");
++        let mut critical = BOOL::default();
++        unsafe { IsProcessCritical(process.0, &mut critical) }.expect("Could not query the probe's critical-process flag");
++        assert!(!critical.as_bool());
++        assert!(identity(pid, &process).is_some());
++        drop(process);
 +        watcher.update(false, || vec![rule.clone()]);
-+        assert!(matches!(rx.recv_timeout(Duration::from_secs(8)), Ok(Event::Blocked(_))));
++        let event = rx.recv_timeout(Duration::from_secs(8));
++        assert!(matches!(event, Ok(Event::Blocked(_))), "Expected a blocked process, got {event:?}");
 +        assert!(exit(&mut graceful).success());
 +
 +        // The watcher sees a new instance while the same rule is still in effect.
 +        let mut stubborn = start(&blocked, "stubborn", false);
-+        assert!(matches!(rx.recv_timeout(Duration::from_secs(8)), Ok(Event::Blocked(_))));
++        let event = rx.recv_timeout(Duration::from_secs(8));
++        assert!(matches!(event, Ok(Event::Blocked(_))), "Expected a blocked process, got {event:?}");
 +        watcher.update(false, Vec::new);
 +        std::thread::sleep(GRACE + Duration::from_millis(300));
 +        assert!(stubborn.0.try_wait().unwrap().is_none());
 +
 +        watcher.update(false, || vec![rule]);
-+        assert!(matches!(rx.recv_timeout(Duration::from_secs(8)), Ok(Event::Blocked(_))));
++        let event = rx.recv_timeout(Duration::from_secs(8));
++        assert!(matches!(event, Ok(Event::Blocked(_))), "Expected a blocked process, got {event:?}");
 +        assert_eq!(exit(&mut stubborn).code(), Some(1));
 +        assert!(sibling.0.try_wait().unwrap().is_none());
 +
