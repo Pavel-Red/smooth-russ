@@ -1,5 +1,5 @@
 diff --git a/crates/core/src/pl.txt b/crates/core/src/pl.txt
-index 1652b73..b46b463 100644
+index 1652b73..b057c6d 100644
 --- a/crates/core/src/pl.txt
 +++ b/crates/core/src/pl.txt
 @@ -4,6 +4,7 @@ That did not work = Nie udało się
@@ -10,7 +10,7 @@ index 1652b73..b46b463 100644
  Copy = Kopiuj
  Home = Panel główny
  Weather = Pogoda
-@@ -516,3 +517,9 @@ MB = MB
+@@ -516,3 +517,11 @@ MB = MB
  KB = KB
  {}/s = {}/s
  {} km/h = {} km/h
@@ -20,8 +20,10 @@ index 1652b73..b46b463 100644
 +Cancel sign-out timer = Anuluj minutnik wylogowania
 +Study = Nauka
 +Holidays = Wakacje
++Custom duration in minutes · Enter = Własny czas w minutach · Enter
++Enter 1 to 1440 minutes = Wpisz od 1 do 1440 minut
 diff --git a/crates/core/src/ru.txt b/crates/core/src/ru.txt
-index 637ad4e..c0adfc5 100644
+index 637ad4e..3478ef5 100644
 --- a/crates/core/src/ru.txt
 +++ b/crates/core/src/ru.txt
 @@ -4,6 +4,7 @@ That did not work = Не получилось
@@ -32,7 +34,7 @@ index 637ad4e..c0adfc5 100644
  Copy = Копировать
  Home = Главная
  Weather = Погода
-@@ -516,3 +517,9 @@ Show on the bar = Показывать на панели
+@@ -516,3 +517,11 @@ Show on the bar = Показывать на панели
  Tray icons = Значки области уведомлений
  Volume mixer = Микшер громкости
  active = загрузки
@@ -42,6 +44,8 @@ index 637ad4e..c0adfc5 100644
 +Cancel sign-out timer = Отменить выход по таймеру
 +Study = Учёба
 +Holidays = Каникулы
++Custom duration in minutes · Enter = Своя длительность в минутах · Enter
++Enter 1 to 1440 minutes = Введите от 1 до 1440 минут
 diff --git a/crates/core/src/store.rs b/crates/core/src/store.rs
 index c3fb781..6f26f1b 100644
 --- a/crates/core/src/store.rs
@@ -82,7 +86,7 @@ index b0c5dd7..6ffc12a 100644
      fn allow() -> Result<()> {
          unsafe {
 diff --git a/crates/shell/src/acts.rs b/crates/shell/src/acts.rs
-index cfe60ea..8f2d3fc 100644
+index cfe60ea..66d9df9 100644
 --- a/crates/shell/src/acts.rs
 +++ b/crates/shell/src/acts.rs
 @@ -137,9 +137,19 @@ impl App {
@@ -151,6 +155,24 @@ index cfe60ea..8f2d3fc 100644
          self.cancel(Tick::Second);
          self.dirty |= topic::TIMER;
          if self.panel() == Some(&What::Start) {
+@@ -537,6 +561,17 @@ impl App {
+                     self.timer(s, false);
+                 }
+             }
++            Field::SignOutTimer => {
++                if let Some(minutes) = text.trim().parse::<i64>().ok().filter(|minutes| (1..=1440).contains(minutes)) {
++                    if self.st.timer.is_none() {
++                        clear(self);
++                        self.set_field(None);
++                        self.start_timer(minutes * 60, false, true);
++                    }
++                } else {
++                    self.say(tr("Enter 1 to 1440 minutes"), "");
++                }
++            }
+             Field::WifiPassword => {
+                 if let Some(ssid) = self.st.wifi_ask.take() {
+                     let _ = self.to.net.send(net::Cmd::Connect(ssid, Some(self.st.draft(f).to_string())));
 diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
 index 7ddb0b3..38c2133 100644
 --- a/crates/shell/src/app.rs
@@ -270,10 +292,18 @@ index 223ee1c..9029a4b 100644
                  st.selected = v as usize;
                  st.switch.truncate(6);
 diff --git a/crates/shell/src/state.rs b/crates/shell/src/state.rs
-index 0c600e0..884b385 100644
+index 0c600e0..8ee6612 100644
 --- a/crates/shell/src/state.rs
 +++ b/crates/shell/src/state.rs
-@@ -164,6 +164,8 @@ pub enum Act {
+@@ -103,6 +103,7 @@ pub enum Field {
+     Todo,
+     Agenda,
+     Timer,
++    SignOutTimer,
+     WifiPassword,
+     Town,
+     Github,
+@@ -164,6 +165,8 @@ pub enum Act {
      CloseWindow(isize),
      Media(os::media::Cmd),
      Timer(i64),
@@ -282,7 +312,7 @@ index 0c600e0..884b385 100644
      Focus,
      TimerPause,
      TimerStop,
-@@ -247,6 +249,8 @@ pub struct Timer {
+@@ -247,6 +250,8 @@ pub struct Timer {
      pub ends: Instant,
      pub paused: Option<Duration>,
      pub focus: bool,
@@ -318,7 +348,7 @@ index 76f4d0b..1a861a2 100644
              f.gap(8.0);
          }
 diff --git a/crates/shell/src/views/home.rs b/crates/shell/src/views/home.rs
-index c8b07ea..47aed32 100644
+index c8b07ea..2f9437a 100644
 --- a/crates/shell/src/views/home.rs
 +++ b/crates/shell/src/views/home.rs
 @@ -3,7 +3,7 @@ use super::bar::{greeting, music_color};
@@ -334,7 +364,7 @@ index c8b07ea..47aed32 100644
  const W: f32 = 456.0;
  const PAD: f32 = 18.0;
  const LIST: f32 = 186.0;
-+const SIGN_OUT_PRESETS_HEIGHT: f32 = 78.0;
++const SIGN_OUT_PRESETS_HEIGHT: f32 = 118.0;
  
  fn tabs(st: &State) -> Vec<Tab> {
      let h = &st.cfg.home;
@@ -366,7 +396,7 @@ index c8b07ea..47aed32 100644
      }
      if let Some(on) = tab(st) {
          let items: Vec<_> = tabs(st)
-@@ -230,6 +241,31 @@ fn timer(ui: &mut Ui, r: Rect) {
+@@ -230,6 +241,34 @@ fn timer(ui: &mut Ui, r: Rect) {
      ui.edit(a, Field::Timer, tr("Timer: 1h 30…"), 13.0);
  }
  
@@ -385,12 +415,15 @@ index c8b07ea..47aed32 100644
 +    } else {
 +        ui.text(tr("Windows sign-out"), a.cut_top(21.0), 13.0, 600, c.text);
 +        a.cut_top(6.0);
-+        let width = (a.w - 8.0) / 2.0;
++        let mut presets = a.cut_top(33.0);
++        a.cut_top(7.0);
++        ui.field(a, Field::SignOutTimer, tr("Custom duration in minutes · Enter"), None, 13.0);
++        let width = (presets.w - 8.0) / 2.0;
 +        for (name, minutes) in [(tr("Study"), 70), (tr("Holidays"), 100)] {
 +            let seconds = minutes * 60;
 +            let label = format!("{name} · {}", exact(seconds));
-+            ui.button(a.cut_left(width), None, &label, Kind::Normal, Act::GameTimer(seconds)).label = format!("{} · {label}", tr("Windows sign-out"));
-+            a.cut_left(8.0);
++            ui.button(presets.cut_left(width), None, &label, Kind::Normal, Act::GameTimer(seconds)).label = format!("{} · {label}", tr("Windows sign-out"));
++            presets.cut_left(8.0);
 +        }
 +    }
 +}
